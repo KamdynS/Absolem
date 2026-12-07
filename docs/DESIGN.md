@@ -143,7 +143,9 @@ Landed so far:
   TUI expands a row's referenced types inline. Semantic tiers upgrade
   the same edges to real resolution.
 - Member-level grouping with context: a changed composite renders whole,
-  unchanged members dimmed, so the diff reads like the type it changed.
+  unchanged members dimmed, so the diff reads like the type it changed;
+  a removed composite carries its members as removed rows, one level
+  down.
 
 - The reference graph is navigable: expansion rows are first-class
   (identity-keyed, recursive, cycle-guarded, jumpable), `gr` inverts the

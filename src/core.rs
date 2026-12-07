@@ -10,12 +10,12 @@
 //!
 //! Output order is deterministic: head order drives the blocks (and the
 //! members within them), removed members trail their block, and removed
-//! top-level items trail the file. A removed composite folds its
-//! members into the one removal row. Blocks with no change anywhere are
-//! dropped. No IO, no language knowledge — this layer never imports
-//! tree-sitter.
+//! top-level items trail the file. A removed composite keeps its
+//! members, one level down — the mirror of an added composite. Blocks
+//! with no change anywhere are dropped. No IO, no language knowledge —
+//! this layer never imports tree-sitter.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::item::Item;
@@ -275,30 +275,34 @@ pub(crate) fn diff(base: &Surface, head: &Surface) -> ChangeSet {
         }
     }
 
-    // Pass 2: removed items from base. Members trail their block; a
-    // member whose parent was itself removed folds into the parent's
-    // removal row. Removed top-level items trail the file.
-    let removed_parents: HashSet<&str> = base
-        .iter()
-        .filter(|i| i.parent.is_none() && !head_by_id.contains_key(&i.id))
-        .map(|i| i.id.name.as_str())
-        .collect();
-    let mut removed_tops: Vec<ItemView> = Vec::new();
+    // Pass 2: removed items from base. A removed composite keeps its
+    // members, one level down, so a deleted type shows what went with
+    // it. Removed top-level items trail the file in base order; a
+    // removed member of a composite that survived attaches to its head
+    // block, and one with no block anywhere stands on its own.
+    let mut removed_blocks: HashMap<&str, usize> = HashMap::new();
     for item in base.iter() {
+        if item.parent.is_none() && !head_by_id.contains_key(&item.id) {
+            removed_blocks.insert(item.id.name.as_str(), blocks.len());
+            blocks.push(ItemView::leaf(ItemStatus::Removed, item.clone()));
+        }
+    }
+    for item in base.iter() {
+        let Some(parent) = item.parent.as_deref() else {
+            continue;
+        };
         if head_by_id.contains_key(&item.id) {
             continue;
         }
         let view = ItemView::leaf(ItemStatus::Removed, item.clone());
-        match item.parent.as_deref() {
-            Some(parent) if removed_parents.contains(parent) => {}
-            Some(parent) => match block_by_name.get(parent) {
-                Some(&index) => blocks[index].members.push(view),
-                None => removed_tops.push(view),
-            },
-            None => removed_tops.push(view),
+        match removed_blocks
+            .get(parent)
+            .or_else(|| block_by_name.get(parent))
+        {
+            Some(&index) => blocks[index].members.push(view),
+            None => blocks.push(view),
         }
     }
-    blocks.extend(removed_tops);
 
     blocks.retain(ItemView::is_changed);
     ChangeSet { blocks }
@@ -478,15 +482,57 @@ mod tests {
     }
 
     #[test]
-    fn removed_composite_folds_its_members() {
+    fn removed_composite_keeps_its_members() {
         let base = surface(vec![
             item("S", Kind::Struct, "struct S"),
             member("S", "S::x", Kind::Field, "S::x: u8"),
+            member("S", "S::new", Kind::Method, "fn S::new() -> Self"),
+            item("F", Kind::Function, "fn F()"),
         ]);
         let cs = diff(&base, &Surface::new());
-        // One removal row for the struct; the field is folded in.
-        assert_eq!(statuses(&cs), vec![("S", "removed")]);
-        assert_eq!(cs.blocks[0].members, []);
+        // One removal row for the struct, carrying what went with it.
+        assert_eq!(statuses(&cs), vec![("S", "removed"), ("F", "removed")]);
+        let members = &cs.blocks[0].members;
+        let names: Vec<_> = members.iter().map(|m| m.item.id.name.as_str()).collect();
+        assert_eq!(names, vec!["S::x", "S::new"]);
+        assert!(members.iter().all(|m| m.status == ItemStatus::Removed));
+    }
+
+    #[test]
+    fn removed_member_attaches_to_its_removal_not_a_same_named_addition() {
+        // The struct goes; a function reuses its name. The field it held
+        // belongs under the removal row, not the new function's block.
+        let base = surface(vec![
+            item("Foo", Kind::Struct, "struct Foo"),
+            member("Foo", "Foo::x", Kind::Field, "Foo::x: u8"),
+        ]);
+        let head = surface(vec![item("Foo", Kind::Function, "fn Foo()")]);
+        let cs = diff(&base, &head);
+        assert_eq!(statuses(&cs), vec![("Foo", "added"), ("Foo", "removed")]);
+        let members: Vec<_> = cs.blocks[1]
+            .members
+            .iter()
+            .map(|m| m.item.id.name.as_str())
+            .collect();
+        assert_eq!(members, vec!["Foo::x"]);
+    }
+
+    #[test]
+    fn removed_member_seen_before_its_composite_still_attaches() {
+        // Rust allows the impl before the type it names.
+        let base = surface(vec![
+            member("S", "S::new", Kind::Method, "fn S::new() -> Self"),
+            item("S", Kind::Struct, "struct S"),
+        ]);
+        let cs = diff(&base, &Surface::new());
+        assert_eq!(cs.blocks.len(), 1);
+        assert_eq!(cs.blocks[0].item.id.name, "S");
+        let members: Vec<_> = cs.blocks[0]
+            .members
+            .iter()
+            .map(|m| m.item.id.name.as_str())
+            .collect();
+        assert_eq!(members, vec!["S::new"]);
     }
 
     #[test]

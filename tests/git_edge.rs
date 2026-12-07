@@ -296,6 +296,47 @@ fn plain_is_the_default_when_stdout_is_piped() {
 }
 
 #[test]
+fn a_removed_type_lists_the_members_it_took() {
+    let repo = ScratchRepo::new();
+    repo.write(
+        "client.go",
+        "package p\n\ntype Client struct {\n\ttimeout int\n}\n\n\
+         func (c Client) Close() error { return nil }\n\nfunc Keep() {}\n",
+    );
+    repo.write(
+        "old.go",
+        "package p\n\ntype Legacy struct {\n\tName string\n}\n",
+    );
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("client.go", "package p\n\nfunc Keep() {}\n");
+    repo.git(&["rm", "-q", "old.go"]);
+    repo.commit("drop the types");
+    // A removed composite keeps its members, one level down, in a file
+    // that survives and in one that does not.
+    assert_eq!(
+        repo.absolem(&["main", "--plain"]),
+        concat!(
+            "client.go\n",
+            "\n",
+            "  - type Client struct\n",
+            "      - Client.timeout int\n",
+            "      - func (c Client) Close() error\n",
+            "\n",
+            "DELETED old.go\n",
+            "\n",
+            "  - type Legacy struct\n",
+            "      - Legacy.Name string\n",
+        )
+    );
+    let doc: serde_json::Value = serde_json::from_str(&repo.absolem(&["main", "--json"])).unwrap();
+    let client = &doc["files"][0]["items"][0];
+    assert_eq!(client["status"], "removed");
+    assert_eq!(client["members"][0]["name"], "Client.timeout");
+    assert_eq!(client["members"][1]["status"], "removed");
+}
+
+#[test]
 fn json_output_is_schema_v3_with_review_metadata() {
     let repo = ScratchRepo::new();
     repo.write(

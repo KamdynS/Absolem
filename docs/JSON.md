@@ -49,7 +49,7 @@ unknown.
 | `signature` | string         | The declaration's signature, without a body. |
 | `line`      | integer        | 1-based line: head side, or base side for a removed item. |
 | `refs`      | array of string | Type names the signature mentions. |
-| `members`   | array of Item  | Fields, variants, and interface/trait methods. |
+| `members`   | array of Item  | Fields, variants, and interface/trait methods; a `removed` composite carries its members as `removed`, one level down. |
 | `before`    | object         | Only on `modified`: the base side's `signature` and `line`. |
 
 ## Examples
