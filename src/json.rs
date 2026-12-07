@@ -4,34 +4,60 @@
 //!
 //! The IR types stay serde-free; this frontend maps them to
 //! `serde_json::Value` by hand so the pure core keeps zero dependencies.
-//! The document carries a `version` so consumers can detect shape drift.
-//! Schema v2: files carry `items` — blocks with a `status` (including
-//! `unchanged` context members), nested `members`, and the `refs` a
-//! signature mentions. `skipped` counts the changed files no producer
-//! supports; it is additive, so it rides v2 until the next bump.
+//! The document carries a `version` so consumers can detect shape drift,
+//! plus review metadata (range, absolem version, tier, coverage) the
+//! composition root passes in as data. The schema and its
+//! compatibility promise are documented in `docs/JSON.md`.
 
 use std::io::{self, Write};
 
 use serde_json::{Value, json};
 
-use crate::core::{Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::core::{Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Tier};
+use crate::git::{DiffMode, RefRange, Rev};
 
-/// Bump when the emitted shape changes incompatibly.
-const SCHEMA_VERSION: u32 = 2;
+/// Bump when the emitted shape changes incompatibly (see `docs/JSON.md`).
+const SCHEMA_VERSION: u32 = 3;
+
+/// What a review compared and how, decided at the composition root.
+pub(crate) struct ReviewMeta<'a> {
+    /// The absolem release that produced the document.
+    pub(crate) absolem: &'a str,
+    pub(crate) range: &'a RefRange,
+    pub(crate) tier: Tier,
+    pub(crate) coverage: Coverage,
+}
 
 pub(crate) fn render_json(
     out: &mut impl Write,
     review: &[FileChange],
-    coverage: Coverage,
+    meta: &ReviewMeta<'_>,
 ) -> io::Result<()> {
     let files: Vec<Value> = review.iter().map(file_json).collect();
     let doc = json!({
         "version": SCHEMA_VERSION,
+        "absolem": meta.absolem,
+        "tier": meta.tier.as_str(),
+        "range": range_json(meta.range),
+        "analyzed": meta.coverage.analyzed,
+        "skipped": meta.coverage.skipped,
         "files": files,
-        "skipped": coverage.skipped,
     });
     serde_json::to_writer(&mut *out, &doc).map_err(io::Error::other)?;
     writeln!(out)
+}
+
+/// The working tree has no ref name, so it is `null` on the head side.
+fn range_json(range: &RefRange) -> Value {
+    let head = match &range.head {
+        Rev::Ref(name) => Some(name.as_str()),
+        Rev::WorkingTree => None,
+    };
+    let mode = match range.mode {
+        DiffMode::MergeBase => "...",
+        DiffMode::Direct => "..",
+    };
+    json!({ "base": range.base, "head": head, "mode": mode })
 }
 
 fn file_json(file: &FileChange) -> Value {
@@ -97,37 +123,99 @@ mod tests {
         }
     }
 
-    fn render(review: &[FileChange]) -> Value {
-        render_covering(review, Coverage::default())
+    fn range(head: Rev, mode: DiffMode) -> RefRange {
+        RefRange {
+            base: "origin/main".into(),
+            head,
+            mode,
+        }
     }
 
-    fn render_covering(review: &[FileChange], coverage: Coverage) -> Value {
+    fn render_with(review: &[FileChange], range: &RefRange, coverage: Coverage) -> Value {
+        let meta = ReviewMeta {
+            absolem: "9.9.9",
+            range,
+            tier: Tier::Syntactic,
+            coverage,
+        };
         let mut buf = Vec::new();
-        render_json(&mut buf, review, coverage).unwrap();
+        render_json(&mut buf, review, &meta).unwrap();
         serde_json::from_slice(&buf).unwrap()
     }
 
+    fn render(review: &[FileChange]) -> Value {
+        let head = range(Rev::Ref("HEAD".into()), DiffMode::MergeBase);
+        let coverage = Coverage {
+            analyzed: review.len(),
+            skipped: 0,
+        };
+        render_with(review, &head, coverage)
+    }
+
+    /// The v3 envelope every document shares, around `files`.
+    fn document(analyzed: usize, files: &Value) -> Value {
+        json!({
+            "version": 3,
+            "absolem": "9.9.9",
+            "tier": "syntactic",
+            "range": { "base": "origin/main", "head": "HEAD", "mode": "..." },
+            "analyzed": analyzed,
+            "skipped": 0,
+            "files": files,
+        })
+    }
+
     #[test]
-    fn empty_review_is_versioned_with_no_files() {
+    fn empty_review_carries_the_v3_envelope() {
+        assert_eq!(render(&[]), document(0, &json!([])));
+    }
+
+    #[test]
+    fn coverage_tells_nothing_analyzed_from_untouched() {
+        let head = range(Rev::Ref("HEAD".into()), DiffMode::MergeBase);
+        let nothing_analyzed = Coverage {
+            analyzed: 0,
+            skipped: 4,
+        };
+        let untouched = Coverage {
+            analyzed: 2,
+            skipped: 4,
+        };
+        let doc = render_with(&[], &head, nothing_analyzed);
+        assert_eq!((&doc["analyzed"], &doc["skipped"]), (&json!(0), &json!(4)));
+        let doc = render_with(&[], &head, untouched);
+        assert_eq!((&doc["analyzed"], &doc["skipped"]), (&json!(2), &json!(4)));
+    }
+
+    #[test]
+    fn range_names_both_sides_and_the_mode() {
+        let direct = range(Rev::Ref("feature".into()), DiffMode::Direct);
         assert_eq!(
-            render(&[]),
-            json!({ "version": 2, "files": [], "skipped": 0 })
+            render_with(&[], &direct, Coverage::default())["range"],
+            json!({ "base": "origin/main", "head": "feature", "mode": ".." })
         );
     }
 
     #[test]
-    fn skipped_files_are_counted() {
-        let coverage = Coverage {
-            analyzed: 0,
-            skipped: 4,
-        };
-        assert_eq!(render_covering(&[], coverage)["skipped"], json!(4));
+    fn working_tree_head_is_null() {
+        let worktree = range(Rev::WorkingTree, DiffMode::MergeBase);
+        assert_eq!(
+            render_with(&[], &worktree, Coverage::default())["range"],
+            json!({ "base": "origin/main", "head": null, "mode": "..." })
+        );
     }
 
     #[test]
     fn output_ends_with_a_newline() {
+        let head = range(Rev::WorkingTree, DiffMode::MergeBase);
+        let meta = ReviewMeta {
+            absolem: "9.9.9",
+            range: &head,
+            tier: Tier::Syntactic,
+            coverage: Coverage::default(),
+        };
         let mut buf = Vec::new();
-        render_json(&mut buf, &[], Coverage::default()).unwrap();
+        render_json(&mut buf, &[], &meta).unwrap();
         assert_eq!(buf.last(), Some(&b'\n'));
     }
 
@@ -161,10 +249,9 @@ mod tests {
         }];
         assert_eq!(
             render(&review),
-            json!({
-                "version": 2,
-                "skipped": 0,
-                "files": [{
+            document(
+                1,
+                &json!([{
                     "path": "f.go",
                     "status": "changed",
                     "items": [
@@ -196,8 +283,8 @@ mod tests {
                             }],
                         },
                     ],
-                }],
-            })
+                }]),
+            )
         );
     }
 
@@ -215,10 +302,9 @@ mod tests {
         }];
         assert_eq!(
             render(&review),
-            json!({
-                "version": 2,
-                "skipped": 0,
-                "files": [{
+            document(
+                1,
+                &json!([{
                     "path": "gone.rs",
                     "status": "deleted",
                     "items": [{
@@ -230,8 +316,8 @@ mod tests {
                         "refs": [],
                         "members": [],
                     }],
-                }],
-            })
+                }]),
+            )
         );
     }
 }
