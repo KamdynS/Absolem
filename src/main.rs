@@ -97,7 +97,7 @@ struct Cli {
     /// merge base, matching what forges show on a PR; `..` diffs the two
     /// trees directly. The default base is the branch origin/HEAD points
     /// at, else the first of origin/main, origin/master, main, master
-    /// that exists.
+    /// that exists. With --pr, a bare base to review the PR against.
     range: Option<String>,
 
     /// Review the working tree — uncommitted changes and untracked
@@ -106,8 +106,10 @@ struct Cli {
     #[arg(long, short = 'w')]
     worktree: bool,
 
-    /// Fetch and review a pull/merge request from origin by number.
-    #[arg(long, conflicts_with_all = ["range", "worktree"])]
+    /// Fetch and review a pull/merge request from origin by number,
+    /// against the default base or a bare base given after it
+    /// (`absolem --pr 42 release/x`).
+    #[arg(long, conflicts_with = "worktree")]
     pr: Option<u32>,
 
     #[command(flatten)]
@@ -181,11 +183,12 @@ fn run(cli: &Cli) -> Result<()> {
 
     let range = match cli.pr {
         Some(number) => {
+            let base = pr_base(&git, cli.range.as_deref())?;
             let head = git
                 .fetch_pr_head(number)
                 .with_context(|| format!("failed to fetch PR/MR {number} from origin"))?;
             RefRange {
-                base: resolve_base(&git)?,
+                base,
                 head: Rev::Ref(head),
                 mode: DiffMode::MergeBase,
             }
@@ -450,6 +453,19 @@ fn resolve_range(git: &impl GitRepo, raw: Option<&str>, worktree: bool) -> Resul
         (false, head) => Rev::Ref(head.unwrap_or("HEAD").to_owned()),
     };
     Ok(RefRange { base, head, mode })
+}
+
+/// The base a PR is reviewed against: a bare base when one is given —
+/// the head is the PR's, so a range has no place here — else the
+/// default base.
+fn pr_base(git: &impl GitRepo, raw: Option<&str>) -> Result<String> {
+    match raw.map(parse_range) {
+        Some((_, Some(_), _) | (_, None, DiffMode::Direct)) => Err(anyhow!(
+            "--pr takes a bare base, not a range; the head is the PR's"
+        )),
+        Some((Some(base), None, DiffMode::MergeBase)) => Ok(base.to_owned()),
+        Some((None, None, DiffMode::MergeBase)) | None => resolve_base(git),
+    }
 }
 
 /// A range side that was present and non-empty.
@@ -851,6 +867,23 @@ mod tests {
             ..FakeGit::default()
         };
         assert_eq!(resolve_base(&git).unwrap(), "origin/main");
+    }
+
+    #[test]
+    fn pr_base_takes_a_bare_base_or_the_default() {
+        let git = FakeGit {
+            origin_head: Some("origin/develop"),
+            refs: &["origin/develop"],
+            ..FakeGit::default()
+        };
+        assert_eq!(pr_base(&git, Some("release/x")).unwrap(), "release/x");
+        assert_eq!(pr_base(&git, Some("release/x...")).unwrap(), "release/x");
+        assert_eq!(pr_base(&git, None).unwrap(), "origin/develop");
+        assert_eq!(pr_base(&git, Some("")).unwrap(), "origin/develop");
+        for range in ["a..b", "a...b", "a..", "..b"] {
+            let err = pr_base(&git, Some(range)).unwrap_err().to_string();
+            assert!(err.contains("bare base"), "{range}: {err}");
+        }
     }
 
     #[test]
