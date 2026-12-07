@@ -266,12 +266,18 @@ impl GitRepo for RealGit {
                 let spec = format!("{}:{}", name, path.display());
                 self.run_checked(&["show", "--end-of-options", &spec])
             }
-            Rev::WorkingTree => std::fs::read_to_string(self.repo_dir.join(path)).map_err(|e| {
-                GitError::WorktreeRead {
-                    path: path.display().to_string(),
-                    reason: e.to_string(),
-                }
-            }),
+            Rev::WorkingTree => {
+                // Committed reads decode `git show` output lossily, so a
+                // working-tree file that is not valid UTF-8 is read the
+                // same way: replacement characters, not an aborted run.
+                let bytes = std::fs::read(self.repo_dir.join(path)).map_err(|e| {
+                    GitError::WorktreeRead {
+                        path: path.display().to_string(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            }
         }
     }
 
