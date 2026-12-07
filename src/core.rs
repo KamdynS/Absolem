@@ -4,17 +4,20 @@
 //! id with a different shape → modified, id in head but not base →
 //! added, id in base but not head → removed. Comparing shape rather than
 //! `signature` keeps a body edit from reading as a structural change,
-//! even where the body shares the declaration's line. Items are then grouped into *blocks*: a top-level
-//! item plus all of its members. A block whose composite changed
-//! anywhere carries **all** of its members — unchanged ones as context —
-//! so a frontend can show the entire enum/struct/interface with the
-//! changes in place, not orphaned member rows.
+//! even where the body shares the declaration's line.
+//!
+//! Items are then grouped into *blocks*: an item plus all of its
+//! members, which nest as deep as the source does — a module's items,
+//! and their fields or variants under those. A block whose composite
+//! changed anywhere carries **all** of its members — unchanged ones as
+//! context — so a frontend can show the entire enum/struct/interface
+//! with the changes in place, not orphaned member rows.
 //!
 //! Output order is deterministic: head order drives the blocks (and the
 //! members within them), removed members trail their block, and removed
 //! top-level items trail the file. A removed composite keeps its
-//! members, one level down — the mirror of an added composite. Blocks
-//! with no change anywhere are dropped. No IO, no language knowledge —
+//! members — the mirror of an added composite. Blocks with no change
+//! anywhere — at any depth — are dropped. No IO, no language knowledge —
 //! this layer never imports tree-sitter.
 
 use std::collections::HashMap;
@@ -72,7 +75,7 @@ impl ItemView {
     }
 
     pub(crate) fn is_changed(&self) -> bool {
-        self.status.is_changed() || self.members.iter().any(|m| m.status.is_changed())
+        self.status.is_changed() || self.members.iter().any(Self::is_changed)
     }
 }
 
@@ -244,6 +247,22 @@ fn final_segment(name: &str) -> &str {
     name.rsplit(['.', ':']).next().unwrap_or(name)
 }
 
+/// The block whose item is named `name`, searching the members of each
+/// block as well: a module's items are its members, and a struct's fields
+/// are members of the struct, so a parent can sit at any depth the source
+/// nests to. First match in render order wins.
+fn block_named<'a>(blocks: &'a mut [ItemView], name: &str) -> Option<&'a mut ItemView> {
+    for block in blocks.iter_mut() {
+        if block.item.id.name == name {
+            return Some(block);
+        }
+        if let Some(found) = block_named(&mut block.members, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 pub(crate) fn diff(base: &Surface, head: &Surface) -> ChangeSet {
     let base_by_id = base.by_id();
     let head_by_id = head.by_id();
@@ -256,38 +275,32 @@ pub(crate) fn diff(base: &Surface, head: &Surface) -> ChangeSet {
         Some(_) => ItemStatus::Unchanged,
     };
 
-    // Pass 1: a block per head top-level item, members attached to the
-    // block whose name their `parent` names. A member whose parent isn't
-    // in the file (an impl for a type declared elsewhere, or a member
-    // seen before its parent) degrades to its own block.
+    // Pass 1: a block per head item, members attached to the block whose
+    // name their `parent` names. A member whose parent isn't in the file
+    // (an impl for a type declared elsewhere, or a member seen before its
+    // parent) degrades to its own block.
     let mut blocks: Vec<ItemView> = Vec::new();
-    let mut block_by_name: HashMap<&str, usize> = HashMap::new();
     for item in head.iter() {
         let attached = item
             .parent
-            .as_ref()
-            .and_then(|p| block_by_name.get(p.as_str()).copied());
-        if let Some(index) = attached {
-            blocks[index]
+            .as_deref()
+            .and_then(|parent| block_named(&mut blocks, parent));
+        match attached {
+            Some(block) => block
                 .members
-                .push(ItemView::leaf(status_of(item), item.clone()));
-        } else {
-            if item.parent.is_none() {
-                block_by_name.insert(item.id.name.as_str(), blocks.len());
-            }
-            blocks.push(ItemView::leaf(status_of(item), item.clone()));
+                .push(ItemView::leaf(status_of(item), item.clone())),
+            None => blocks.push(ItemView::leaf(status_of(item), item.clone())),
         }
     }
 
     // Pass 2: removed items from base. A removed composite keeps its
-    // members, one level down, so a deleted type shows what went with
-    // it. Removed top-level items trail the file in base order; a
+    // members, however deep, so a deleted type or module shows what went
+    // with it. Removed top-level items trail the file in base order; a
     // removed member of a composite that survived attaches to its head
     // block, and one with no block anywhere stands on its own.
-    let mut removed_blocks: HashMap<&str, usize> = HashMap::new();
+    let survivors = blocks.len();
     for item in base.iter() {
         if item.parent.is_none() && !head_by_id.contains_key(&item.id) {
-            removed_blocks.insert(item.id.name.as_str(), blocks.len());
             blocks.push(ItemView::leaf(ItemStatus::Removed, item.clone()));
         }
     }
@@ -299,12 +312,15 @@ pub(crate) fn diff(base: &Surface, head: &Surface) -> ChangeSet {
             continue;
         }
         let view = ItemView::leaf(ItemStatus::Removed, item.clone());
-        match removed_blocks
-            .get(parent)
-            .or_else(|| block_by_name.get(parent))
-        {
-            Some(&index) => blocks[index].members.push(view),
-            None => blocks.push(view),
+        // A removal row outranks a head block of the same name: the
+        // member went with the composite that vanished, not with
+        // whatever since took its name.
+        if let Some(block) = block_named(&mut blocks[survivors..], parent) {
+            block.members.push(view);
+        } else if let Some(block) = block_named(&mut blocks, parent) {
+            block.members.push(view);
+        } else {
+            blocks.push(view);
         }
     }
 
@@ -541,6 +557,66 @@ mod tests {
             .map(|m| m.item.id.name.as_str())
             .collect();
         assert_eq!(members, vec!["S::new"]);
+    }
+
+    #[test]
+    fn a_module_block_holds_its_items_and_their_members() {
+        let head = surface(vec![
+            item("inner", Kind::Module, "mod inner {"),
+            member("inner", "inner::S", Kind::Struct, "pub struct S {"),
+            member("inner::S", "inner::S::x", Kind::Field, "x: u8,"),
+            member("inner", "inner::helper", Kind::Function, "pub fn helper()"),
+        ]);
+        let cs = diff(&Surface::new(), &head);
+        assert_eq!(statuses(&cs), vec![("inner", "added")]);
+        let block = &cs.blocks[0];
+        let names: Vec<_> = block
+            .members
+            .iter()
+            .map(|m| m.item.id.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["inner::S", "inner::helper"]);
+        let fields: Vec<_> = block.members[0]
+            .members
+            .iter()
+            .map(|m| m.item.id.name.as_str())
+            .collect();
+        assert_eq!(fields, vec!["inner::S::x"]);
+    }
+
+    #[test]
+    fn a_change_two_levels_down_keeps_the_block_above_it() {
+        let base = surface(vec![
+            item("inner", Kind::Module, "mod inner {"),
+            member("inner", "inner::S", Kind::Struct, "pub struct S {"),
+        ]);
+        let head = surface(vec![
+            item("inner", Kind::Module, "mod inner {"),
+            member("inner", "inner::S", Kind::Struct, "pub struct S {"),
+            member("inner::S", "inner::S::x", Kind::Field, "x: u8,"),
+        ]);
+        let cs = diff(&base, &head);
+        // The module and the struct both held still; the field is what
+        // moved, and it must not be the only row — the rows it sits
+        // inside have to come with it.
+        assert_eq!(statuses(&cs), vec![("inner", "unchanged")]);
+        assert_eq!(cs.blocks[0].members[0].members[0].status, ItemStatus::Added);
+    }
+
+    #[test]
+    fn a_removed_module_keeps_the_members_its_items_took() {
+        let base = surface(vec![
+            item("inner", Kind::Module, "mod inner {"),
+            member("inner", "inner::S", Kind::Struct, "pub struct S {"),
+            member("inner::S", "inner::S::x", Kind::Field, "x: u8,"),
+        ]);
+        let cs = diff(&base, &Surface::new());
+        assert_eq!(statuses(&cs), vec![("inner", "removed")]);
+        let members = &cs.blocks[0].members;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].item.id.name, "inner::S");
+        assert_eq!(members[0].status, ItemStatus::Removed);
+        assert_eq!(members[0].members[0].item.id.name, "inner::S::x");
     }
 
     #[test]

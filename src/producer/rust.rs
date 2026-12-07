@@ -1,26 +1,31 @@
-//! Tree-sitter-based extraction of top-level Rust items.
+//! Tree-sitter-based extraction of Rust items.
 //!
-//! Walks the root's direct children, mirroring the Go producer. Each
-//! item's `signature` is the declaration as the file writes it: whole
-//! source lines, sliced by byte range, never regenerated. A body or
+//! Walks the file's items, mirroring the Go producer. Each item's
+//! `signature` is the declaration as the file writes it: whole source
+//! lines, sliced by byte range, never regenerated. A body or
 //! initialiser written on later lines is elided and the line that closes
 //! it carried in `footer`; one written on the declaration's own line is
 //! displayed with it.
 //!
-//! Composite items are descended one level, mirroring the Go producer:
-//! struct fields, enum variants, trait members, and impl members each
-//! become their own `Item` named `Parent::member` (`<Type as
-//! Trait>::method` for trait impls), so a member change diffs to exactly
-//! that member. `placement` records where the source writes a member —
-//! inside its parent's braces, or inside the `impl` block it belongs to
-//! — so a frontend can print the line the file prints. A body written on
-//! a single line has no member lines of its own, so it stays whole in
-//! its composite's declaration.
+//! Composite items are descended, mirroring the Go producer: struct
+//! fields, enum variants, trait members, and impl members each become
+//! their own `Item` named `Parent::member` (`<Type as Trait>::method`
+//! for trait impls), so a member change diffs to exactly that member.
+//! An inline `mod name { … }` is a composite too: it is an item of its
+//! own, and the items written inside its braces are its members, named
+//! the way Rust names them (`inner::Thing`, `inner::S::field`). A
+//! `mod foo;` names another file and writes nothing here; the items it
+//! points at are extracted from that file.
 //!
-//! Deliberately not extracted: items nested in inline `mod` blocks,
-//! unions, macros, and fields of individual enum variants (the variant's
-//! declaration, braces included, is its signature). Each is a later
-//! refinement, not a silent gap.
+//! `placement` records where the source writes an item — at the file's
+//! top level, inside the braces of the composite it belongs to, or
+//! inside the `impl` block it belongs to — so a frontend can print the
+//! line the file prints. A body written on a single line has no member
+//! lines of its own, so it stays whole in its composite's declaration.
+//!
+//! Deliberately not extracted: unions, macros, and fields of individual
+//! enum variants (the variant's declaration, braces included, is its
+//! signature). Each is a later refinement, not a silent gap.
 
 use std::path::Path;
 
@@ -96,6 +101,47 @@ pub(crate) struct RustProducer {
     parser: Parser,
 }
 
+/// Where the items being extracted sit, which decides how their names are
+/// qualified and where a frontend prints them: the file's top level, or
+/// the braces of an inline module.
+struct Scope {
+    /// The module path every name in this scope carries in front: empty
+    /// at the file's top level, `inner::` inside `mod inner`.
+    prefix: String,
+    /// The composite the source writes these items inside — the module
+    /// they belong to, named the way that module's own item is.
+    parent: Option<String>,
+    /// Where the source writes them, relative to that composite.
+    placement: Placement,
+}
+
+impl Scope {
+    const fn top() -> Self {
+        Self {
+            prefix: String::new(),
+            parent: None,
+            placement: Placement::TopLevel,
+        }
+    }
+
+    /// The scope inside `mod name { … }`, whose items are the module's
+    /// members.
+    fn module(&self, name: &str) -> Self {
+        let qualified = self.qualify(name);
+        Self {
+            prefix: format!("{qualified}::"),
+            parent: Some(qualified),
+            placement: Placement::Body,
+        }
+    }
+
+    /// The name an item declared in this scope carries: its identifier,
+    /// prefixed by the module path it sits under.
+    fn qualify(&self, name: &str) -> String {
+        format!("{}{}", self.prefix, name)
+    }
+}
+
 impl RustProducer {
     pub(crate) fn new() -> Result<Self, ProducerError> {
         let mut parser = Parser::new();
@@ -109,44 +155,92 @@ impl Producer for RustProducer {
         let tree = parse_clean(&mut self.parser, source)?;
         let root = tree.root_node();
         let mut surface = Surface::new();
+        let scope = Scope::top();
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
-            extract_into(child, source, path, &mut surface);
+            extract_into(child, source, path, &scope, &mut surface);
         }
         Ok(surface)
     }
 }
 
-fn extract_into(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
+fn extract_into(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &mut Surface) {
     // Node kinds are strings defined by the vendored grammar; the
     // tree-sitter bindings generate no Rust enum for them, so string
     // matching is the supported dispatch form.
     match node.kind() {
-        "function_item" => push_named(node, source, path, Kind::Function, body_cut(node), out),
+        "function_item" => push_named(
+            node,
+            source,
+            path,
+            scope,
+            Kind::Function,
+            body_cut(node),
+            out,
+        ),
         "struct_item" => {
-            push_named(node, source, path, Kind::Struct, body_cut(node), out);
-            extract_struct_fields(node, source, path, out);
+            push_named(node, source, path, scope, Kind::Struct, body_cut(node), out);
+            extract_struct_fields(node, source, path, scope, out);
         }
         "enum_item" => {
-            push_named(node, source, path, Kind::Enum, body_cut(node), out);
-            extract_variants(node, source, path, out);
+            push_named(node, source, path, scope, Kind::Enum, body_cut(node), out);
+            extract_variants(node, source, path, scope, out);
         }
         "trait_item" => {
-            push_named(node, source, path, Kind::Trait, body_cut(node), out);
-            extract_trait_members(node, source, path, out);
+            push_named(node, source, path, scope, Kind::Trait, body_cut(node), out);
+            extract_trait_members(node, source, path, scope, out);
         }
-        "type_item" => push_named(node, source, path, Kind::TypeAlias, None, out),
-        "const_item" => push_named(node, source, path, Kind::Const, value_cut(node), out),
-        "static_item" => push_named(node, source, path, Kind::Static, value_cut(node), out),
-        "impl_item" => extract_impl(node, source, path, out),
-        // Skipped: attributes, `use`, inline `mod`, `extern` blocks,
-        // unions, and macros. None contribute top-level API shape here.
+        "type_item" => push_named(node, source, path, scope, Kind::TypeAlias, None, out),
+        "const_item" => push_named(node, source, path, scope, Kind::Const, value_cut(node), out),
+        "static_item" => push_named(
+            node,
+            source,
+            path,
+            scope,
+            Kind::Static,
+            value_cut(node),
+            out,
+        ),
+        "mod_item" => extract_module(node, source, path, scope, out),
+        "impl_item" => extract_impl(node, source, path, scope, out),
+        // Skipped: attributes, `use`, a `mod foo;` that names another
+        // file, `extern` blocks, unions, and macros. None contribute API
+        // shape to this file.
         _ => {}
     }
 }
 
-/// The exclude list for reference collection on a top-level item: its
-/// own name plus its declared generic parameters.
+/// An inline module: an item whose body is its braces, and whose members
+/// are the items written inside them, named by the module path. A
+/// `mod foo;` names another file — its contents are that file's items —
+/// so the declaration itself contributes nothing here.
+fn extract_module(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &mut Surface) {
+    let Some(body) = node.child_by_field_name("body") else {
+        return;
+    };
+    // A module written on one line is displayed whole, contents
+    // included, so its shape covers the line: an edit inside it reads as
+    // a modified module. Its contents are not extracted for the same
+    // reason a one-line struct's fields are not — they are already on
+    // screen, and a change to one is a change to the line.
+    let one_line = !spans_lines(body);
+    let shape_cut = (!one_line).then(|| body.start_byte());
+    push_named(node, source, path, scope, Kind::Module, shape_cut, out);
+    if one_line {
+        return;
+    }
+    let Some(name) = name_field(node, source) else {
+        return;
+    };
+    let inner = scope.module(name);
+    let mut cursor = body.walk();
+    for child in body.children(&mut cursor) {
+        extract_into(child, source, path, &inner, out);
+    }
+}
+
+/// The exclude list for reference collection on an item: its own name
+/// plus its declared generic parameters.
 fn own_excludes<'a>(node: Node<'_>, source: &'a str) -> Vec<&'a str> {
     let mut excludes = type_param_names(node, source);
     if let Some(name) = name_field(node, source) {
@@ -159,10 +253,17 @@ fn own_excludes<'a>(node: Node<'_>, source: &'a str) -> Vec<&'a str> {
 /// `Struct::field`; tuple fields key positionally as `Struct::0`,
 /// `Struct::1`, …. A body written on one line has no member lines of its
 /// own, so it stays whole in the struct's declaration.
-fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
-    let Some(parent) = name_field(node, source) else {
+fn extract_struct_fields(
+    node: Node<'_>,
+    source: &str,
+    path: &Path,
+    scope: &Scope,
+    out: &mut Surface,
+) {
+    let Some(name) = name_field(node, source) else {
         return;
     };
+    let parent = scope.qualify(name);
     let Some(body) = elidable(node) else {
         return;
     };
@@ -177,7 +278,7 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
                 if field.kind() != "field_declaration" {
                     continue;
                 }
-                let Some(name) = name_field(field, source) else {
+                let Some(field_name) = name_field(field, source) else {
                     continue;
                 };
                 push_member(
@@ -185,8 +286,8 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
                     source,
                     path,
                     Kind::Field,
-                    format!("{parent}::{name}"),
-                    parent,
+                    format!("{parent}::{field_name}"),
+                    &parent,
                     Placement::Body,
                     None,
                     &excludes,
@@ -212,7 +313,7 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
                         path,
                         Kind::Field,
                         format!("{parent}::{index}"),
-                        parent,
+                        &parent,
                         Placement::Body,
                         None,
                         &excludes,
@@ -229,10 +330,11 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
 
 /// One `Item` per enum variant on a line of its own, `Enum::Variant`,
 /// with the variant's declaration as written — payload included.
-fn extract_variants(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
-    let Some(parent) = name_field(node, source) else {
+fn extract_variants(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &mut Surface) {
+    let Some(name) = name_field(node, source) else {
         return;
     };
+    let parent = scope.qualify(name);
     let Some(body) = elidable(node) else {
         return;
     };
@@ -245,7 +347,7 @@ fn extract_variants(node: Node<'_>, source: &str, path: &Path, out: &mut Surface
         if variant.kind() != "enum_variant" {
             continue;
         }
-        let Some(name) = name_field(variant, source) else {
+        let Some(variant_name) = name_field(variant, source) else {
             continue;
         };
         push_member(
@@ -253,8 +355,8 @@ fn extract_variants(node: Node<'_>, source: &str, path: &Path, out: &mut Surface
             source,
             path,
             Kind::Variant,
-            format!("{parent}::{name}"),
-            parent,
+            format!("{parent}::{variant_name}"),
+            &parent,
             Placement::Body,
             None,
             &excludes,
@@ -266,10 +368,17 @@ fn extract_variants(node: Node<'_>, source: &str, path: &Path, out: &mut Surface
 /// One `Item` per trait member: required and default methods
 /// (`TraitMethod`), associated types (`AssocType`), and associated
 /// consts (`Const`).
-fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
-    let Some(parent) = name_field(node, source) else {
+fn extract_trait_members(
+    node: Node<'_>,
+    source: &str,
+    path: &Path,
+    scope: &Scope,
+    out: &mut Surface,
+) {
+    let Some(name) = name_field(node, source) else {
         return;
     };
+    let parent = scope.qualify(name);
     let Some(body) = elidable(node) else {
         return;
     };
@@ -285,7 +394,7 @@ fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Su
             "const_item" => Kind::Const,
             _ => continue,
         };
-        let Some(name) = name_field(member, source) else {
+        let Some(member_name) = name_field(member, source) else {
             continue;
         };
         let mut excludes = parent_excludes.clone();
@@ -300,8 +409,8 @@ fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Su
             source,
             path,
             kind,
-            format!("{parent}::{name}"),
-            parent,
+            format!("{parent}::{member_name}"),
+            &parent,
             Placement::Body,
             shape_cut,
             &excludes,
@@ -310,11 +419,13 @@ fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Su
     }
 }
 
-/// Pushes one top-level item whose identifier is in the `name` field.
+/// Pushes one item whose identifier is in the `name` field, named by the
+/// module path it sits under and written where the scope says.
 fn push_named(
     node: Node<'_>,
     source: &str,
     path: &Path,
+    scope: &Scope,
     kind: Kind,
     shape_cut: Option<usize>,
     out: &mut Surface,
@@ -329,14 +440,14 @@ fn push_named(
         id: ItemId {
             path: path.to_path_buf(),
             kind,
-            name: name.into(),
+            name: scope.qualify(name),
         },
         signature: declaration.text,
         shape: shape(source, node, shape_cut),
         line: start_line(node),
-        parent: None,
+        parent: scope.parent.clone(),
         refs: collect_refs(node, source, cut, &own_excludes(node, source)),
-        placement: Placement::TopLevel,
+        placement: scope.placement.clone(),
         footer: declaration.footer,
     });
 }
@@ -345,13 +456,14 @@ fn push_named(
 /// consts, and associated types. The receiver type is reduced to its base
 /// identifier (so `impl Foo<T>` and `impl Foo<U>` share `Foo::method`); a
 /// trait impl qualifies the name with the trait.
-fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
+fn extract_impl(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &mut Surface) {
     let Some(type_node) = node.child_by_field_name("type") else {
         return;
     };
-    let Some(type_name) = first_type_identifier(type_node, source) else {
+    let Some(receiver) = first_type_identifier(type_node, source) else {
         return;
     };
+    let type_name = scope.qualify(receiver);
     let trait_name = node
         .child_by_field_name("trait")
         .and_then(|t| first_type_identifier(t, source));
@@ -367,7 +479,9 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
         footer: closing_line(source, body),
     };
     let mut impl_excludes = type_param_names(node, source);
-    impl_excludes.push(type_name);
+    // The bare name as written: that is how this declaration spells the
+    // type when it mentions it, so that is what a reference walk sees.
+    impl_excludes.push(receiver);
     if let Some(tr) = trait_name {
         impl_excludes.push(tr);
     }
@@ -399,7 +513,7 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
             path,
             kind,
             qualified,
-            type_name,
+            &type_name,
             Placement::Block(block.clone()),
             shape_cut,
             &excludes,
@@ -750,10 +864,118 @@ mod tests {
     }
 
     #[test]
-    fn inline_module_contents_are_not_extracted() {
-        let items = extract("pub fn outer() {}\nmod inner {\n    pub fn hidden() {}\n}\n");
+    fn an_inline_module_is_an_item_and_what_it_holds_are_its_members() {
+        let items = extract(
+            "mod inner {\n    pub struct S;\n    pub fn helper() -> u8 {\n        todo!()\n    }\n}\n",
+        );
+        assert_eq!(items.len(), 3);
+
+        assert_eq!(items[0].id.kind, Kind::Module);
+        assert_eq!(items[0].id.name, "inner");
+        assert_eq!(items[0].signature, "mod inner {");
+        assert_eq!(items[0].footer.as_deref(), Some("}"));
+        assert_eq!(items[0].placement, Placement::TopLevel);
+        assert_eq!(items[0].parent, None);
+
+        assert_eq!(items[1].id.kind, Kind::Struct);
+        assert_eq!(items[1].id.name, "inner::S");
+        assert_eq!(items[1].signature, "pub struct S;");
+        assert_eq!(items[1].placement, Placement::Body);
+        assert_eq!(items[1].parent.as_deref(), Some("inner"));
+        assert_eq!(items[1].line.0, 2);
+
+        assert_eq!(items[2].id.kind, Kind::Function);
+        assert_eq!(items[2].id.name, "inner::helper");
+        assert_eq!(items[2].signature, "pub fn helper() -> u8 {");
+        assert_eq!(items[2].footer.as_deref(), Some("}"));
+        assert_eq!(items[2].parent.as_deref(), Some("inner"));
+    }
+
+    #[test]
+    fn nested_modules_qualify_every_level() {
+        let items = extract("mod a {\n    mod b {\n        pub struct S;\n    }\n}\n");
+        let names: Vec<&str> = items.iter().map(|i| i.id.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "a::b", "a::b::S"]);
+        assert_eq!(items[1].id.kind, Kind::Module);
+        assert_eq!(items[1].signature, "mod b {");
+        assert_eq!(items[1].footer.as_deref(), Some("}"));
+        assert_eq!(items[1].placement, Placement::Body);
+        assert_eq!(items[1].parent.as_deref(), Some("a"));
+        assert_eq!(items[2].parent.as_deref(), Some("a::b"));
+        assert_eq!(items[2].placement, Placement::Body);
+    }
+
+    #[test]
+    fn a_module_items_keep_their_own_members() {
+        let items = extract(concat!(
+            "mod inner {\n",
+            "    pub struct S {\n",
+            "        x: u8,\n",
+            "    }\n",
+            "    impl S {\n",
+            "        fn go(&self) {}\n",
+            "    }\n",
+            "}\n",
+        ));
+        let names: Vec<&str> = items.iter().map(|i| i.id.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["inner", "inner::S", "inner::S::x", "inner::S::go"]
+        );
+        assert_eq!(items[2].id.kind, Kind::Field);
+        assert_eq!(items[2].signature, "x: u8,");
+        assert_eq!(items[2].parent.as_deref(), Some("inner::S"));
+        assert_eq!(items[2].placement, Placement::Body);
+        assert_eq!(items[3].id.kind, Kind::Method);
+        assert_eq!(items[3].parent.as_deref(), Some("inner::S"));
+        assert_eq!(
+            items[3].placement,
+            Placement::Block(Block {
+                header: "impl S {".into(),
+                footer: "}".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_one_line_module_is_displayed_whole_and_holds_no_members() {
+        let item = only("mod inner { pub struct S; }\n");
+        assert_eq!(item.id.kind, Kind::Module);
+        assert_eq!(item.signature, "mod inner { pub struct S; }");
+        assert_eq!(item.footer, None);
+        // Its shape covers the line, so editing what it holds reads as a
+        // modification of the module rather than vanishing.
+        assert_ne!(item.shape, "mod inner");
+    }
+
+    #[test]
+    fn a_module_declaration_for_another_file_is_not_an_item() {
+        let items = extract("mod foo;\npub fn f() {}\n");
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].id.name, "outer");
+        assert_eq!(items[0].id.name, "f");
+    }
+
+    #[test]
+    fn module_items_hold_their_identity_when_unrelated_items_move() {
+        let body = |value: &str| {
+            format!(
+                "mod inner {{\n    pub struct S {{\n        x: u8,\n    }}\n    pub fn f() -> u8 {{\n        {value}\n    }}\n}}\n"
+            )
+        };
+        let base = extract(&body("0"));
+        let head = extract(&format!("pub fn added() {{}}\n{}", body("1")));
+        let module_items = |items: &[Item]| -> Vec<(String, Kind, String)> {
+            items
+                .iter()
+                .filter(|i| i.id.name.starts_with("inner"))
+                .map(|i| (i.id.name.clone(), i.id.kind, i.shape.clone()))
+                .collect()
+        };
+        // Identical identity and shape: the extra top-level item and the
+        // body edit moved nothing, so the diff sees no structural change.
+        assert_eq!(module_items(&base), module_items(&head));
+        assert_eq!(base.len(), 4);
+        assert_eq!(head.len(), 5);
     }
 
     #[test]

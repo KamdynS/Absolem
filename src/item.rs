@@ -8,10 +8,13 @@
 //!
 //! The disambiguator is currently just a string baked into `name`:
 //! plain functions, structs, interfaces, types, consts, vars use their
-//! identifier; methods use `Receiver.Method` (Go) or `Type::method` /
-//! `<Type as Trait>::method` (Rust). That covers every shape Go and Rust
-//! permit at the top level today. Richer disambiguators can extend the
-//! type later without breaking the matching contract.
+//! identifier, a module's items carry the module path in front of it
+//! (`inner::Thing`, `inner::S::field`), and methods use `Receiver.Method`
+//! (Go) or `Type::method` / `<Type as Trait>::method` (Rust). Every
+//! name is derived from the source's own identifiers, never from the
+//! order a traversal happens to walk in, so identity holds when
+//! unrelated items move. Richer disambiguators can extend the type later
+//! without breaking the matching contract.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -117,10 +120,14 @@ pub(crate) enum Kind {
     // Rust adds these to the shared shapes above. `Enum` and `Trait` are
     // Rust's analogues to a Go struct/interface; `Static` to a top-level
     // `var`. They stay distinct so a struct and an enum (or a const and a
-    // static) of the same name never collide on identity.
+    // static) of the same name never collide on identity. `Module` is
+    // Rust's namespace: an item of its own, so a module that appears or
+    // vanishes shows as that, and so the items declared inside it group
+    // under it the way a struct's fields group under the struct.
     Enum,
     Trait,
     Static,
+    Module,
     // Members of a composite item, named `Parent.child` (Go) or
     // `Parent::child` (Rust). Extracted as their own items so a field or
     // variant change diffs to exactly that member, not a whole-type blur.
@@ -152,6 +159,7 @@ impl Kind {
             Self::Enum => "enum",
             Self::Trait => "trait",
             Self::Static => "static",
+            Self::Module => "module",
             Self::Field => "field",
             Self::InterfaceMethod => "interface_method",
             Self::Variant => "variant",
