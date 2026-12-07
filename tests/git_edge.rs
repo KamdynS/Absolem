@@ -88,6 +88,20 @@ impl ScratchRepo {
     fn absolem(&self, args: &[&str]) -> String {
         self.absolem_in("", args)
     }
+
+    /// Runs the built absolem binary at the repo root, asserting failure
+    /// and returning stderr.
+    fn absolem_fails(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_absolem"))
+            .args(args)
+            .current_dir(&self.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "absolem {args:?} succeeded");
+        String::from_utf8(out.stderr).unwrap()
+    }
 }
 
 impl Drop for ScratchRepo {
@@ -182,6 +196,23 @@ fn runs_identically_from_a_subdirectory() {
         from_root,
         "src/lib.rs\n  ~ pub fn a(x: u8)\n      was: pub fn a()\n"
     );
+}
+
+#[test]
+fn a_dash_prefixed_ref_is_rejected_before_git_reads_it_as_an_option() {
+    let repo = ScratchRepo::new();
+    repo.write("a.go", "package p\n");
+    repo.commit("base");
+    let target = repo.dir.join("injected");
+    let arg = format!("--output={}", target.display());
+    let stderr = repo.absolem_fails(&["--", &arg]);
+    assert!(stderr.contains("is not a commit"), "{stderr}");
+    let leftovers: Vec<_> = std::fs::read_dir(&repo.dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("injected"))
+        .collect();
+    assert_eq!(leftovers.len(), 0, "git wrote {leftovers:?}");
 }
 
 #[test]
