@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::{FileChange, FileChangeKind, ItemStatus, ItemView, Resolution, Tier};
 use crate::item::{Definition, Item, Position};
+use crate::surface::Surface;
 
 /// Grants semantic resolution over one tree at one ref: given a file and
 /// a position in it, the definition the name there points to.
@@ -107,9 +108,9 @@ pub(crate) struct Semantic<R> {
 }
 
 impl<R> Semantic<R> {
-    /// A review that does not attempt resolution: no frontend consumes
-    /// resolved edges today except JSON, so the others ask for nothing
-    /// and pay nothing.
+    /// A review that does not attempt resolution through this accounting:
+    /// only the JSON frontend reports a tier, so only it asks here. The
+    /// TUI resolves its index separately and reports per row, never a tier.
     pub(crate) const fn unasked() -> Self {
         Self {
             base: None,
@@ -207,6 +208,94 @@ pub(crate) fn needs_base(review: &[FileChange]) -> bool {
         }
         FileChangeKind::Unparseable => false,
     })
+}
+
+/// Every definition the head-wide index pass found, keyed by where the
+/// source writes the reference — the file it is in and the position of the
+/// name. A resolved `TypeRef` carries the same definition; this map lets
+/// the review's own rows (separately extracted from the same files) pick
+/// it up without asking the server a second time.
+pub(crate) type Edges = HashMap<(PathBuf, Position), Definition>;
+
+/// How many reference edges the TUI's index pass resolves before it stops.
+/// Each edge is one request to the language server; the bound keeps the
+/// index a background wait instead of a stall on a huge tree. Edges past
+/// it keep the name heuristic, which the frontend labels as a guess.
+const MAX_EDGES: usize = 2_000;
+
+/// Resolves every head-side reference in a head-wide set of surfaces —
+/// the index the TUI navigates — and returns where each one landed. The
+/// items are left carrying their definitions too, so `TypeIndex::build`
+/// can invert the resolved edges. A server error or the edge budget ends
+/// the pass early; whatever resolved before it stands.
+pub(crate) fn resolve_edges(
+    resolver: &mut impl Resolver,
+    surfaces: &mut [Surface],
+    resolvable: impl Fn(&Path) -> bool,
+) -> Edges {
+    let mut edges = Edges::new();
+    let mut seen = 0;
+    for surface in surfaces {
+        for item in surface.iter_mut() {
+            if seen >= MAX_EDGES {
+                return edges;
+            }
+            if !resolvable(&item.id.path) {
+                continue;
+            }
+            for reference in &mut item.refs {
+                seen += 1;
+                if seen > MAX_EDGES {
+                    return edges;
+                }
+                match resolver.definition(&item.id.path, reference.at) {
+                    Ok(Some(definition)) => {
+                        edges.insert((item.id.path.clone(), reference.at), definition.clone());
+                        reference.definition = Some(definition);
+                    }
+                    Ok(None) => {}
+                    Err(_) => return edges,
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Copies the head-side definitions an index pass found into a review's
+/// rows, so the TUI's rows navigate the same edges the index does. A
+/// removed row's content lives at the base ref, where these positions mean
+/// something else, so it is left as displayed; a modified row's base
+/// snapshot is left the same way, while the row itself takes the head
+/// definition.
+pub(crate) fn apply_edges(review: &[FileChange], edges: &Edges) -> Vec<FileChange> {
+    fn apply_item(item: &mut Item, edges: &Edges) {
+        for reference in &mut item.refs {
+            if reference.definition.is_none() {
+                reference.definition = edges.get(&(item.id.path.clone(), reference.at)).cloned();
+            }
+        }
+    }
+    fn apply_view(view: &mut ItemView, edges: &Edges) {
+        if !matches!(view.status, ItemStatus::Removed) {
+            apply_item(&mut view.item, edges);
+        }
+        for member in &mut view.members {
+            apply_view(member, edges);
+        }
+    }
+    let mut out = review.to_vec();
+    for file in &mut out {
+        match &mut file.kind {
+            FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset) => {
+                for block in &mut changeset.blocks {
+                    apply_view(block, edges);
+                }
+            }
+            FileChangeKind::Unparseable => {}
+        }
+    }
+    out
 }
 
 impl<R: Resolver> Semantic<R> {
@@ -567,6 +656,124 @@ mod tests {
         semantic.refs = counts.0;
         semantic.resolved = counts.1;
         semantic
+    }
+
+    fn surface(items: Vec<Item>) -> Surface {
+        let mut surface = Surface::new();
+        for item in items {
+            surface.push(item);
+        }
+        surface
+    }
+
+    #[test]
+    fn a_surface_pass_resolves_edges_and_hands_them_back() {
+        let mut resolver =
+            FakeResolver::answering(&[("f.go", at(3, 10), Some(definition("types.go", 5)))]);
+        let mut surfaces = vec![surface(vec![item(
+            "f.go",
+            "F",
+            &[("Client", at(3, 10)), ("Missing", at(4, 2))],
+        )])];
+
+        let edges = resolve_edges(&mut resolver, &mut surfaces, go);
+        assert_eq!(
+            edges.get(&(PathBuf::from("f.go"), at(3, 10))),
+            Some(&definition("types.go", 5)),
+            "the index pass returns where each edge landed"
+        );
+        assert_eq!(edges.len(), 1, "an unresolved edge maps to nothing");
+        let items: Vec<&Item> = surfaces[0].iter().collect();
+        assert_eq!(items[0].refs[0].definition, Some(definition("types.go", 5)));
+        assert_eq!(items[0].refs[1].definition, None);
+    }
+
+    #[test]
+    fn an_unsupported_language_is_not_asked_about() {
+        let mut resolver = FakeResolver::answering(&[]);
+        let mut surfaces = vec![surface(vec![item("lib.rs", "F", &[("Handle", at(1, 5))])])];
+        let edges = resolve_edges(&mut resolver, &mut surfaces, |path: &Path| {
+            path.extension().is_some_and(|extension| extension == "go")
+        });
+        assert!(edges.is_empty());
+        assert_eq!(resolver.asked, [] as [(PathBuf, Position); 0]);
+    }
+
+    #[test]
+    fn a_server_error_keeps_what_resolved_before_it() {
+        let mut resolver =
+            FakeResolver::answering(&[("f.go", at(3, 10), Some(definition("types.go", 5)))]);
+        resolver.fails = true;
+        let mut surfaces = vec![surface(vec![item("f.go", "F", &[("Client", at(3, 10))])])];
+        let edges = resolve_edges(&mut resolver, &mut surfaces, go);
+        assert!(edges.is_empty(), "the failing edge stops the pass");
+        assert_eq!(surfaces[0].iter().next().unwrap().refs[0].definition, None);
+    }
+
+    #[test]
+    fn an_index_pass_fills_the_head_rows_and_leaves_the_base_side() {
+        let index_edge = at(3, 10);
+        let base_edge = at(2, 4);
+        let edges = Edges::from([
+            (
+                (PathBuf::from("f.go"), index_edge),
+                definition("types.go", 5),
+            ),
+            ((PathBuf::from("f.go"), base_edge), definition("old.go", 1)),
+        ]);
+
+        let mut added = item("f.go", "A", &[("Client", index_edge)]);
+        added.line = Line(3);
+        let mut head = item("f.go", "G", &[("Client", index_edge)]);
+        head.line = Line(3);
+        let before = item("f.go", "G", &[("Old", base_edge)]);
+        let mut removed = item("f.go", "R", &[("Client", index_edge)]);
+        removed.line = Line(3);
+        let mut member = item("f.go", "G.field", &[("Client", index_edge)]);
+        member.parent = Some("G".into());
+        let review = review(vec![
+            leaf(ItemStatus::Added, added),
+            ItemView {
+                status: ItemStatus::Modified {
+                    before: Box::new(before),
+                },
+                item: head,
+                members: vec![leaf(ItemStatus::Unchanged, member)],
+            },
+            leaf(ItemStatus::Removed, removed),
+        ]);
+
+        let out = apply_edges(&review, &edges);
+        let FileChangeKind::Changed(changeset) = &out[0].kind else {
+            unreachable!()
+        };
+        let blocks = &changeset.blocks;
+        assert_eq!(
+            blocks[0].item.refs[0].definition,
+            Some(definition("types.go", 5)),
+            "an added head row takes the definition"
+        );
+        assert_eq!(
+            blocks[1].item.refs[0].definition,
+            Some(definition("types.go", 5)),
+            "a modified row's head side takes it too"
+        );
+        let ItemStatus::Modified { before } = &blocks[1].status else {
+            unreachable!()
+        };
+        assert_eq!(
+            before.refs[0].definition, None,
+            "the base snapshot lives at the base ref"
+        );
+        assert_eq!(
+            blocks[1].members[0].item.refs[0].definition,
+            Some(definition("types.go", 5)),
+            "members are head rows too"
+        );
+        assert_eq!(
+            blocks[2].item.refs[0].definition, None,
+            "a removed row has no head location to trust"
+        );
     }
 
     #[test]

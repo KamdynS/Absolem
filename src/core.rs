@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::item::Item;
+use crate::item::{Definition, Item, Line};
 use crate::surface::Surface;
 
 /// How one item moved between the two Surfaces.
@@ -167,31 +167,51 @@ pub(crate) struct Resolved<'a> {
     pub(crate) candidates: usize,
 }
 
-/// A head-wide index of item definitions by name, for resolving
-/// `TypeRef`s: exact name match, with a fallback to the final segment
-/// of a qualified name (`pkg.Client` → `Client`). Members attach to
-/// their parent's entry across files, so an `impl` in another file
-/// lands on the type it extends. Every definition of a colliding name
-/// is kept; resolution prefers one in the referencing item's own file,
-/// then falls back to the first seen.
+/// A head-wide index of item definitions, for resolving `TypeRef`s.
+///
+/// Two tiers live here. The name tier is exact match (with a fallback to
+/// the final segment of a qualified name, `pkg.Client` → `Client`) and is
+/// what a reference without a resolved definition falls back to. The
+/// resolved tier keys by declaration *site* — the path and line a
+/// `Definition` names — so an edge a language server resolved lands on the
+/// item it actually points at, however contested its name is.
+///
+/// Members attach to their parent's entry across files, so an `impl` in
+/// another file lands on the type it extends. Every definition of a
+/// colliding name is kept; the name tier prefers one in the referencing
+/// item's own file, then falls back to the first seen.
 #[derive(Debug, Default)]
 pub(crate) struct TypeIndex {
     by_name: HashMap<String, Vec<ItemView>>,
+    /// Declaration site → the names declared there, so a resolved
+    /// `Definition` can find the item — and with it, the members the name
+    /// tier attached — back.
+    by_site: HashMap<PathBuf, HashMap<Line, Vec<String>>>,
     /// The inverse edge: type name → every item whose signature
     /// references it. Keyed by the final segment of the reference as
     /// written, matching how `lookup` normalizes.
     users: HashMap<String, Vec<ItemView>>,
+    /// The resolved inverse: the site a reference resolved to → every item
+    /// whose signature references it. Exact where `users` is a guess.
+    users_at: HashMap<PathBuf, HashMap<Line, Vec<ItemView>>>,
 }
 
 impl TypeIndex {
     pub(crate) fn build(surfaces: &[Surface]) -> Self {
         let mut by_name: HashMap<String, Vec<ItemView>> = HashMap::new();
+        let mut by_site: HashMap<PathBuf, HashMap<Line, Vec<String>>> = HashMap::new();
         for surface in surfaces {
             for item in surface.iter().filter(|i| i.parent.is_none()) {
                 by_name
                     .entry(item.id.name.clone())
                     .or_default()
                     .push(ItemView::leaf(ItemStatus::Unchanged, item.clone()));
+                by_site
+                    .entry(item.id.path.clone())
+                    .or_default()
+                    .entry(item.line)
+                    .or_default()
+                    .push(item.id.name.clone());
             }
         }
         for surface in surfaces {
@@ -215,18 +235,75 @@ impl TypeIndex {
             }
         }
         let mut users: HashMap<String, Vec<ItemView>> = HashMap::new();
+        let mut users_at: HashMap<PathBuf, HashMap<Line, Vec<ItemView>>> = HashMap::new();
         for surface in surfaces {
             for item in surface.iter() {
+                let view = || ItemView::leaf(ItemStatus::Unchanged, item.clone());
                 for reference in &item.refs {
                     let name = final_segment(&reference.name);
-                    users
-                        .entry(name.to_owned())
-                        .or_default()
-                        .push(ItemView::leaf(ItemStatus::Unchanged, item.clone()));
+                    users.entry(name.to_owned()).or_default().push(view());
+                    if let Some(definition) = &reference.definition {
+                        users_at
+                            .entry(definition.path.clone())
+                            .or_default()
+                            .entry(definition.line)
+                            .or_default()
+                            .push(view());
+                    }
                 }
             }
         }
-        Self { by_name, users }
+        Self {
+            by_name,
+            by_site,
+            users,
+            users_at,
+        }
+    }
+
+    /// The item a resolved `Definition` names, when the index carries it:
+    /// a definition outside the indexed tree — the standard library, a
+    /// dependency — has none, and the frontend says where it lives
+    /// instead of pretending to know its shape. `name` is the reference as
+    /// written, which picks the right name when a site declares several.
+    pub(crate) fn at(&self, definition: &Definition, name: &str) -> Option<&ItemView> {
+        let wanted = final_segment(name);
+        let declared = self
+            .by_site
+            .get(&definition.path)
+            .and_then(|lines| lines.get(&definition.line))
+            .and_then(|names| {
+                names
+                    .iter()
+                    .find(|declared| final_segment(declared) == wanted)
+                    .or_else(|| names.first())
+            })
+            .map_or(wanted, String::as_str);
+        let defs = self.by_name.get(declared)?;
+        let in_file: Vec<&ItemView> = defs
+            .iter()
+            .filter(|def| def.item.id.path == definition.path)
+            .collect();
+        in_file
+            .iter()
+            .find(|def| def.item.line == definition.line)
+            .or_else(|| {
+                if in_file.len() == 1 {
+                    in_file.first()
+                } else {
+                    None
+                }
+            })
+            .copied()
+    }
+
+    /// Every item whose signature resolves to the definition at
+    /// `path:line` — the exact inverse of a resolved edge.
+    pub(crate) fn resolving_to(&self, path: &Path, line: Line) -> &[ItemView] {
+        self.users_at
+            .get(path)
+            .and_then(|lines| lines.get(&line))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Every item whose signature references `name` — the reverse of
@@ -259,7 +336,9 @@ impl TypeIndex {
 }
 
 /// `pkg.Client` → `Client`, `Foo::Bar` → `Bar`; a bare name unchanged.
-fn final_segment(name: &str) -> &str {
+/// Shared with the TUI, which matches an item's declared name against the
+/// names its rows reference the same way the index does.
+pub(crate) fn final_segment(name: &str) -> &str {
     name.rsplit(['.', ':']).next().unwrap_or(name)
 }
 
@@ -350,7 +429,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::item::{ItemId, Kind, Line, Placement};
+    use crate::item::{ItemId, Kind, Line, Placement, Position, TypeRef};
 
     fn item(name: &str, kind: Kind, sig: &str) -> Item {
         Item {
@@ -737,6 +816,78 @@ mod tests {
         // is reported.
         let far = index.lookup("Config", Path::new("other.go")).unwrap();
         assert_eq!(far.candidates, 2);
+    }
+
+    #[test]
+    fn a_resolved_definition_finds_the_item_at_its_site() {
+        let mut first = item("Client", Kind::Struct, "type Client struct");
+        first.id.path = PathBuf::from("first/client.go");
+        first.line = Line(3);
+        let mut second = item("Client", Kind::Struct, "type Client struct");
+        second.id.path = PathBuf::from("second/client.go");
+        second.line = Line(7);
+        let index = TypeIndex::build(&[surface(vec![first]), surface(vec![second])]);
+
+        let at_second = Definition {
+            path: PathBuf::from("second/client.go"),
+            line: Line(7),
+        };
+        assert_eq!(
+            index.at(&at_second, "pkg.Client").unwrap().item.id.path,
+            PathBuf::from("second/client.go"),
+            "the server's site wins over the first-seen name"
+        );
+        // A line the index does not know still answers when the file holds
+        // one definition of that name, so a small drift keeps the
+        // signature rather than dropping to a bare path.
+        let nearby = Definition {
+            path: PathBuf::from("second/client.go"),
+            line: Line(8),
+        };
+        assert_eq!(
+            index.at(&nearby, "Client").unwrap().item.id.path,
+            PathBuf::from("second/client.go")
+        );
+        // A definition outside the indexed tree has no shape to offer.
+        let outside = Definition {
+            path: PathBuf::from("/usr/local/go/src/io/io.go"),
+            line: Line(86),
+        };
+        assert!(index.at(&outside, "io.Reader").is_none());
+    }
+
+    #[test]
+    fn resolving_to_inverts_only_resolved_edges() {
+        let mut client = item("Client", Kind::Struct, "type Client struct");
+        client.id.path = PathBuf::from("a/client.go");
+        client.line = Line(4);
+        let site = Definition {
+            path: PathBuf::from("a/client.go"),
+            line: Line(4),
+        };
+        let mut ours = item("Open", Kind::Function, "func Open() *Client");
+        ours.refs = vec![TypeRef {
+            name: "Client".into(),
+            at: Position { line: 1, column: 1 },
+            definition: Some(site),
+        }];
+        let mut guessed = item("Guess", Kind::Function, "func Guess() *Client");
+        guessed.refs = vec![TypeRef::displayed(
+            "Client",
+            Position { line: 1, column: 1 },
+        )];
+        let index = TypeIndex::build(&[surface(vec![client, ours, guessed])]);
+
+        let names: Vec<_> = index
+            .resolving_to(Path::new("a/client.go"), Line(4))
+            .iter()
+            .map(|u| u.item.id.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Open"], "only the resolved edge inverts");
+        // The name tier still carries both, which is the fallback a guess
+        // is shown with.
+        assert_eq!(index.users_of("Client").len(), 2);
+        assert_eq!(index.resolving_to(Path::new("b/client.go"), Line(4)), []);
     }
 
     #[test]

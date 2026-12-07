@@ -145,7 +145,14 @@ Landed so far:
 - Go's semantic tier, first slice: the JSON frontend resolves `TypeRef`
   edges through the user's `gopls`, over a scratch checkout of each ref,
   and reports the tier it actually reached — `semantic` only when every
-  edge in the review resolved. Navigation on resolved edges is next.
+  edge in the review resolved.
+- Navigation on resolved edges: the TUI resolves the head-wide index in
+  the background, `Tab`/`gd` follow an edge to the definition the server
+  names — another package, or a file outside the reviewed tree with its
+  own row — and `gr` inverts the resolved edges before falling back to
+  the name index for a reference the server did not place, marking that
+  row `(by name)`. A key pressed before the index lands waits for it; the
+  first frame never does.
 - Member-level grouping with context: a changed composite renders whole,
   unchanged members dimmed, so the diff reads like the type it changed;
   a removed composite carries its members as removed rows, one level
@@ -163,8 +170,6 @@ Landed so far:
 
 Next:
 
-- Navigation on resolved edges: real go-to-definition and
-  find-references from the TUI, instead of the name-matched index.
 - The Neovim plugin consuming the JSON IR.
 - Wire the markdown frontend into an actual CI pipeline.
 
