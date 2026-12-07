@@ -30,6 +30,10 @@ impl Surface {
         self.items.iter()
     }
 
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Item> {
+        self.items.iter_mut()
+    }
+
     pub(crate) fn by_id(&self) -> HashMap<&ItemId, &Item> {
         self.items.iter().map(|i| (&i.id, i)).collect()
     }

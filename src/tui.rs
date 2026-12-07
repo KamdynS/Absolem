@@ -14,8 +14,14 @@
 //! color: added green, removed red, modified yellow with the old signature
 //! dimmed beneath. The cursor's row is shown reversed. All colors are
 //! ANSI palette entries, never RGB, so the view absorbs the terminal
-//! emulator's theme instead of fighting it. No resolution and no
-//! navigation across refs — just shape, plus a jump out to `$EDITOR`.
+//! emulator's theme instead of fighting it.
+//!
+//! Navigation runs on resolved edges where they exist. The head-wide index
+//! arrives on a channel while the review is already on screen; a `Tab`,
+//! `gd` or `gr` pressed before it lands waits for it there, never on the
+//! first frame. An edge the language server resolved names its real
+//! definition — another file, another package, or the standard library —
+//! and an edge it did not keeps the name heuristic, marked as a guess.
 
 use std::collections::HashSet;
 use std::io;
@@ -33,7 +39,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use crate::core::{
     Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex,
 };
-use crate::item::{ItemId, Line as SourceLine};
+use crate::item::{Definition, ItemId, Line as SourceLine, TypeRef};
 use crate::render::{ReviewMeta, UNPARSEABLE_NOTE, summarize};
 
 /// The authority to open the user's editor at a location. The TUI can
@@ -89,8 +95,20 @@ struct Rendered {
     referenced: Vec<bool>,
     /// Parallel to `stops`: the row's identity, `None` for file headers.
     paths: Vec<Option<RowPath>>,
+    /// Parallel to `stops`: for a row unfolded by a `Tab`, the row whose
+    /// expansion produced it. `gd` uses it to land on the first definition
+    /// rather than on a `gr` user or a member.
+    owned: Vec<Option<RowPath>>,
     /// Indices into `stops` that are file rows — the `{` / `}` waypoints.
     headers: Vec<usize>,
+}
+
+/// What the background index hands the pane once it lands: the review with
+/// its head-side edges filled in from the same resolution that fed the
+/// index, and that head-wide index.
+pub(crate) struct Navigation {
+    pub(crate) review: Vec<FileChange>,
+    pub(crate) index: TypeIndex,
 }
 
 /// A decoded normal-mode command. `usize` payloads are repeat counts; the
@@ -123,6 +141,9 @@ enum Motion {
     NextFile(usize),
     /// `Tab` — expand or collapse the types the cursor's item references.
     Expand,
+    /// `gd` — jump to the definition of the cursor row's first type
+    /// reference.
+    Definition,
     /// `gr` — show or hide what references the cursor's item.
     Usages,
     /// `Enter` — open the cursor's item in the user's editor.
@@ -208,11 +229,18 @@ impl InputState {
             return None;
         }
 
-        // `gr`: the one non-`gg` completion of a pending `g`.
-        if self.pending_g && !ctrl && code == KeyCode::Char('r') {
-            self.pending_g = false;
-            self.count = None;
-            return Some(Motion::Usages);
+        // `gr` and `gd`: the two non-`gg` completions of a pending `g`.
+        if self.pending_g && !ctrl {
+            let motion = match code {
+                KeyCode::Char('r') => Some(Motion::Usages),
+                KeyCode::Char('d') => Some(Motion::Definition),
+                _ => None,
+            };
+            if let Some(motion) = motion {
+                self.pending_g = false;
+                self.count = None;
+                return Some(motion);
+            }
         }
 
         // Any other key ends a dangling `g` and consumes the pending count.
@@ -256,7 +284,7 @@ struct App {
     /// The head-wide index expansions resolve against.
     index: TypeIndex,
     /// Where `index` arrives from while it is still being built.
-    pending_index: Option<Receiver<TypeIndex>>,
+    pending_index: Option<Receiver<Navigation>>,
     /// Rows whose expansion is currently open, by identity — positions
     /// shift as rows unfold, identities don't.
     expanded: HashSet<RowPath>,
@@ -273,6 +301,9 @@ struct App {
     referenced: Vec<bool>,
     /// Parallel to `stops`: the row's identity, `None` for file headers.
     paths: Vec<Option<RowPath>>,
+    /// Parallel to `stops`: the row whose `Tab` expansion produced this
+    /// definition row.
+    owned: Vec<Option<RowPath>>,
     /// Indices into `stops` that are file rows — the `{` / `}` waypoints.
     headers: Vec<usize>,
     /// Stop indices whose row matched the last committed search.
@@ -307,6 +338,7 @@ impl App {
             expandable: Vec::new(),
             referenced: Vec::new(),
             paths: Vec::new(),
+            owned: Vec::new(),
             headers: Vec::new(),
             matches: Vec::new(),
             summary: summarize(review),
@@ -332,6 +364,7 @@ impl App {
             expandable,
             referenced,
             paths,
+            owned,
             headers,
         } = render_lines(
             &self.review,
@@ -348,6 +381,7 @@ impl App {
         self.expandable = expandable;
         self.referenced = referenced;
         self.paths = paths;
+        self.owned = owned;
         self.headers = headers;
         if let Some(on) = on
             && let Some(found) = self.paths.iter().position(|p| p.as_ref() == Some(&on))
@@ -359,9 +393,10 @@ impl App {
         self.scroll_to_cursor();
     }
 
-    /// Installs the type index once its build delivers it. `wait`
-    /// blocks until then, for the keys that need it; otherwise only a
-    /// finished index is taken. A build that died leaves the index empty.
+    /// Installs the index once its build delivers it — the review's head
+    /// edges and the head-wide index together. `wait` blocks until then,
+    /// for the keys that need it; otherwise only a finished build is
+    /// taken. A build that died leaves the name tier in place.
     fn take_index(&mut self, wait: bool) {
         let Some(pending) = &self.pending_index else {
             return;
@@ -370,14 +405,15 @@ impl App {
             pending.recv().ok()
         } else {
             match pending.try_recv() {
-                Ok(index) => Some(index),
+                Ok(navigation) => Some(navigation),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => None,
             }
         };
         self.pending_index = None;
-        if let Some(index) = received {
-            self.index = index;
+        if let Some(navigation) = received {
+            self.review = navigation.review;
+            self.index = navigation.index;
             self.rerender();
         }
     }
@@ -413,6 +449,37 @@ impl App {
             self.usages_open.insert(path);
         }
         self.rerender();
+        None
+    }
+
+    /// `gd`: unfolds the cursor row's type references (if they are not
+    /// already) and lands on the first definition row beneath it — the
+    /// resolved one when the server answered, the name-index match when
+    /// not, and a row pointing outside the reviewed tree when that is
+    /// where the definition lives. Returns a footer notice when the row
+    /// leads nowhere.
+    fn goto_definition(&mut self) -> Option<String> {
+        self.take_index(true);
+        let Some(path) = self.paths.get(self.cursor).cloned().flatten() else {
+            return Some(" nothing to follow here ".to_owned());
+        };
+        if !self.expanded.contains(&path) {
+            if !self.expandable.get(self.cursor).copied().unwrap_or(false) {
+                return Some(" nothing to follow here ".to_owned());
+            }
+            self.expanded.insert(path.clone());
+            self.rerender();
+        }
+        let below = self.cursor + 1..self.stops.len();
+        let Some(target) = below.into_iter().find(|&i| {
+            self.owned
+                .get(i)
+                .is_some_and(|owner| owner.as_ref() == Some(&path))
+        }) else {
+            return Some(" nothing to follow here ".to_owned());
+        };
+        self.cursor = target;
+        self.scroll_to_cursor();
         None
     }
 
@@ -463,7 +530,7 @@ impl App {
             Motion::NextFile(n) => self.next_file(n),
             // Unfolds, Open, and Quit are handled by the event loop:
             // they either re-render or act outside the pane.
-            Motion::Expand | Motion::Usages | Motion::Open | Motion::Quit => {}
+            Motion::Expand | Motion::Definition | Motion::Usages | Motion::Open | Motion::Quit => {}
         }
     }
 
@@ -777,6 +844,7 @@ struct LineBuilder {
     expandable: Vec<bool>,
     referenced: Vec<bool>,
     paths: Vec<Option<RowPath>>,
+    owned: Vec<Option<RowPath>>,
     headers: Vec<usize>,
 }
 
@@ -789,24 +857,105 @@ fn jump(view: &ItemView) -> JumpTarget {
     }
 }
 
+/// What a row's type reference points to, and how the run knows it.
+enum Edge<'a> {
+    /// The language server resolved it to an item the index carries: the
+    /// definition, its members, and whatever it references in turn.
+    Resolved(&'a ItemView),
+    /// The server resolved it to a definition the index does not carry —
+    /// another module, or the standard library. There is a real place to
+    /// go, but no signature to show without leaving the pane.
+    Outside(&'a Definition),
+    /// No resolution: the name index's best match, which the UI marks as
+    /// a guess rather than presenting it as the definition.
+    Guessed(Resolved<'a>),
+}
+
+/// Where a reference resolves, resolved-first: a `TypeRef` that carries a
+/// definition is followed to that site, and only one without falls back to
+/// the name index.
+fn edge<'a>(index: &'a TypeIndex, view: &ItemView, reference: &'a TypeRef) -> Option<Edge<'a>> {
+    reference.definition.as_ref().map_or_else(
+        || {
+            index
+                .lookup(&reference.name, &view.item.id.path)
+                .map(Edge::Guessed)
+        },
+        |definition| {
+            Some(
+                index
+                    .at(definition, &reference.name)
+                    .map_or(Edge::Outside(definition), Edge::Resolved),
+            )
+        },
+    )
+}
+
 /// Whether `Tab` on this row would unfold anything: at least one of its
-/// references resolves to a definition not already on the row's path
-/// (expanding a cycle would loop forever).
+/// references leads somewhere not already on the row's path (expanding a
+/// cycle would loop forever).
 fn can_expand(view: &ItemView, path: &RowPath, index: &TypeIndex) -> bool {
-    view.item.refs.iter().any(|r| {
-        index
-            .lookup(&r.name, &view.item.id.path)
-            .is_some_and(|res| !path.contains(&res.def.item.id))
+    view.item.refs.iter().any(|r| match edge(index, view, r) {
+        Some(Edge::Resolved(def)) => !path.contains(&def.item.id),
+        Some(Edge::Outside(_)) => true,
+        Some(Edge::Guessed(resolved)) => !path.contains(&resolved.def.item.id),
+        None => false,
     })
 }
 
 /// Whether `gr` on this row would unfold anything: something other than
-/// the item itself (or a row already on the path) references its name.
+/// the item itself (or a row already on the path) references it.
 fn has_users(view: &ItemView, path: &RowPath, index: &TypeIndex) -> bool {
-    index
-        .users_of(&view.item.id.name)
+    users(index, view)
         .iter()
-        .any(|u| u.item.id != view.item.id && !path.contains(&u.item.id))
+        .any(|user| user.view.item.id != view.item.id && !path.contains(&user.view.item.id))
+}
+
+/// One item that references the row's item, and whether that is a
+/// resolved edge or a name match standing in for one.
+struct User<'a> {
+    view: &'a ItemView,
+    /// The reference did not resolve, so this row is the name heuristic's
+    /// answer and the UI must say so.
+    guessed: bool,
+}
+
+/// Who references `view`'s item. The inverse of resolved edges comes
+/// first and exact. A name match joins it only when its own reference did
+/// not resolve — a candidate whose matching reference resolved to a
+/// different definition is not a user, and a name match for the same
+/// item is already there, exactly. Without any resolution this is the
+/// name heuristic the TUI had before, marked as the guess it is.
+fn users<'a>(index: &'a TypeIndex, view: &'a ItemView) -> Vec<User<'a>> {
+    let mut users: Vec<User<'a>> = index
+        .resolving_to(&view.item.id.path, view.item.line)
+        .iter()
+        .map(|view| User {
+            view,
+            guessed: false,
+        })
+        .collect();
+    let name = crate::core::final_segment(&view.item.id.name);
+    for candidate in index.users_of(&view.item.id.name) {
+        if users
+            .iter()
+            .any(|user| user.view.item.id == candidate.item.id)
+        {
+            continue;
+        }
+        let unresolved = candidate
+            .item
+            .refs
+            .iter()
+            .any(|r| crate::core::final_segment(&r.name) == name && r.definition.is_none());
+        if unresolved {
+            users.push(User {
+                view: candidate,
+                guessed: true,
+            });
+        }
+    }
+    users
 }
 
 /// What the row builders consult: what the review covers, which rows
@@ -827,6 +976,7 @@ impl LineBuilder {
             expandable: self.expandable,
             referenced: self.referenced,
             paths: self.paths,
+            owned: self.owned,
             headers: self.headers,
         }
     }
@@ -840,12 +990,27 @@ impl LineBuilder {
         referenced: bool,
         path: Option<RowPath>,
     ) {
+        self.stop_owned(line, jump, expandable, referenced, path, None);
+    }
+
+    /// A stop that also remembers which row's `Tab` unfolded it, so `gd`
+    /// can tell a definition row from a member or a `gr` user.
+    fn stop_owned(
+        &mut self,
+        line: Line<'static>,
+        jump: Option<JumpTarget>,
+        expandable: bool,
+        referenced: bool,
+        path: Option<RowPath>,
+        owner: Option<RowPath>,
+    ) {
         self.stops
             .push(u16::try_from(self.lines.len()).unwrap_or(u16::MAX));
         self.jumps.push(jump);
         self.expandable.push(expandable);
         self.referenced.push(referenced);
         self.paths.push(path);
+        self.owned.push(owner);
         self.lines.push(line);
     }
 
@@ -964,50 +1129,100 @@ impl LineBuilder {
     /// already on the path renders as a cycle note instead of looping.
     fn expansion(&mut self, view: &ItemView, indent: usize, row_path: &RowPath, ctx: &RenderCtx) {
         let pad = " ".repeat(indent + 4);
-        for r in &view.item.refs {
-            let Some(resolved) = ctx.index.lookup(&r.name, &view.item.id.path) else {
-                continue;
-            };
-            if row_path.contains(&resolved.def.item.id) {
-                self.lines.push(
-                    Line::from(format!("{pad}↺ {} (cycle)", r.name))
-                        .cyan()
-                        .dim(),
-                );
-                continue;
+        for reference in &view.item.refs {
+            match edge(ctx.index, view, reference) {
+                Some(Edge::Resolved(def)) => {
+                    if row_path.contains(&def.item.id) {
+                        self.cycle_note(&pad, &reference.name);
+                        continue;
+                    }
+                    self.definition_rows(def, None, indent + 4, row_path, ctx);
+                }
+                Some(Edge::Outside(definition)) => {
+                    self.outside_row(&pad, reference, definition, row_path);
+                }
+                Some(Edge::Guessed(resolved)) => {
+                    if row_path.contains(&resolved.def.item.id) {
+                        self.cycle_note(&pad, &reference.name);
+                        continue;
+                    }
+                    self.definition_rows(
+                        resolved.def,
+                        Some(resolved.candidates),
+                        indent + 4,
+                        row_path,
+                        ctx,
+                    );
+                }
+                None => {}
             }
-            self.definition_rows(&resolved, indent + 4, row_path, ctx);
         }
     }
 
-    /// A resolved definition: its header row (`▸ signature · where`,
-    /// noting contested names), collapsed by default — one `Tab` per
-    /// level. Expanding the header reveals its members and then
-    /// whatever the definition itself references.
+    fn cycle_note(&mut self, pad: &str, name: &str) {
+        self.lines
+            .push(Line::from(format!("{pad}↺ {name} (cycle)")).cyan().dim());
+    }
+
+    /// A definition the server resolved to a place the index does not
+    /// carry — another module, or the standard library. There is no
+    /// signature to unfold, so the row names the reference and where it
+    /// really lives; `Enter` opens it there.
+    fn outside_row(
+        &mut self,
+        pad: &str,
+        reference: &TypeRef,
+        definition: &Definition,
+        owner: &RowPath,
+    ) {
+        self.stop_owned(
+            Line::from(vec![
+                Span::raw(format!("{pad}↗ {}", reference.name)),
+                Span::raw(format!(
+                    "  · {}:{}",
+                    definition.path.display(),
+                    definition.line
+                ))
+                .dim(),
+            ])
+            .cyan(),
+            Some(JumpTarget {
+                path: definition.path.clone(),
+                line: definition.line,
+            }),
+            false,
+            false,
+            None,
+            Some(owner.clone()),
+        );
+    }
+
+    /// A definition row: its header (`▸ signature · where`), collapsed by
+    /// default — one `Tab` per level. `candidates` is `Some` when the row
+    /// came from the name index rather than a resolved edge, and then the
+    /// header says so however uncontested the name is. Expanding the
+    /// header reveals its members and then whatever the definition itself
+    /// references.
     fn definition_rows(
         &mut self,
-        resolved: &Resolved<'_>,
+        def: &ItemView,
+        candidates: Option<usize>,
         indent: usize,
         parent: &RowPath,
         ctx: &RenderCtx,
     ) {
-        let def = resolved.def;
         let pad = " ".repeat(indent);
         let def_path = parent.child(&def.item.id);
-        let at = if resolved.candidates > 1 {
-            format!(
-                "  · {}:{} (1 of {} definitions)",
-                def.item.id.path.display(),
-                def.item.line,
-                resolved.candidates
-            )
-        } else {
-            format!("  · {}:{}", def.item.id.path.display(), def.item.line)
+        let site = format!("  · {}:{}", def.item.id.path.display(), def.item.line);
+        let at = match candidates {
+            Some(n) if n > 1 => format!("{site} (by name, 1 of {n} definitions)"),
+            Some(_) => format!("{site} (by name)"),
+            None => site,
         };
         // The header unfolds members as well as references, so it is
         // expandable whenever it has either.
         let expandable = !def.members.is_empty() || can_expand(def, &def_path, ctx.index);
-        self.stop(
+        self.stop_owned(
             Line::from(vec![
                 Span::raw(format!("{pad}▸ {}", one_line(&def.item.signature))),
                 Span::raw(at).dim(),
@@ -1017,6 +1232,7 @@ impl LineBuilder {
             expandable,
             has_users(def, &def_path, ctx.index),
             Some(def_path.clone()),
+            Some(parent.clone()),
         );
         if ctx.expanded.contains(&def_path) {
             for member in &def.members {
@@ -1042,27 +1258,38 @@ impl LineBuilder {
     /// The items whose signatures reference `view`'s item — the reverse
     /// direction — unfolded beneath its row. Same contract as expansion
     /// rows: each is a stop, jumpable and unfoldable in turn, with the
-    /// row path as the cycle guard.
+    /// row path as the cycle guard. A list the index could only match by
+    /// name says so on every row.
     fn usage_rows(&mut self, view: &ItemView, indent: usize, row_path: &RowPath, ctx: &RenderCtx) {
         let pad = " ".repeat(indent + 4);
-        for user in ctx.index.users_of(&view.item.id.name) {
-            if user.item.id == view.item.id || row_path.contains(&user.item.id) {
+        for user in users(ctx.index, view) {
+            let referrer = user.view;
+            if referrer.item.id == view.item.id || row_path.contains(&referrer.item.id) {
                 continue;
             }
-            let user_path = row_path.child(&user.item.id);
-            let at = format!("  · {}:{}", user.item.id.path.display(), user.item.line);
+            let user_path = row_path.child(&referrer.item.id);
+            let site = format!(
+                "  · {}:{}",
+                referrer.item.id.path.display(),
+                referrer.item.line
+            );
+            let at = if user.guessed {
+                format!("{site} (by name)")
+            } else {
+                site
+            };
             self.stop(
                 Line::from(vec![
-                    Span::raw(format!("{pad}◂ {}", one_line(&user.item.signature))),
+                    Span::raw(format!("{pad}◂ {}", one_line(&referrer.item.signature))),
                     Span::raw(at).dim(),
                 ])
                 .magenta(),
-                Some(jump(user)),
-                can_expand(user, &user_path, ctx.index),
-                has_users(user, &user_path, ctx.index),
+                Some(jump(referrer)),
+                can_expand(referrer, &user_path, ctx.index),
+                has_users(referrer, &user_path, ctx.index),
                 Some(user_path.clone()),
             );
-            self.unfolded(user, indent + 4, &user_path, ctx);
+            self.unfolded(referrer, indent + 4, &user_path, ctx);
         }
     }
 }
@@ -1148,7 +1375,7 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
 pub(crate) fn run(
     review: &[FileChange],
     meta: &ReviewMeta<'_>,
-    index: Receiver<TypeIndex>,
+    navigation: Receiver<Navigation>,
     editor: &impl EditorLauncher,
 ) -> io::Result<()> {
     let mut app = App::new(
@@ -1157,7 +1384,7 @@ pub(crate) fn run(
         meta.range.to_string(),
         TypeIndex::default(),
     );
-    app.pending_index = Some(index);
+    app.pending_index = Some(navigation);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, editor);
     ratatui::restore();
@@ -1184,10 +1411,12 @@ const KEYMAP: &[(&str, &str)] = &[
     ("/", "search"),
     ("n / N", "next / previous match"),
     ("tab", "expand or collapse the types a row references"),
+    ("gd", "jump to its first type's definition"),
     ("gr", "show or hide what references the row"),
     ("enter", "open the row in $EDITOR"),
     ("?", "this help"),
     ("q / esc", "quit"),
+    ("(by name)", "matched by name, not resolved"),
 ];
 
 /// The keymap as display lines: keys left, descriptions right and
@@ -1321,6 +1550,7 @@ fn event_loop(
                         Motion::Quit => return Ok(()),
                         Motion::Open => notice = open_in_editor(terminal, app, editor)?,
                         Motion::Expand => notice = app.toggle_expand(),
+                        Motion::Definition => notice = app.goto_definition(),
                         Motion::Usages => notice = app.toggle_usages(),
                         _ => app.apply(motion),
                     }
@@ -1459,6 +1689,24 @@ mod tests {
 
     fn text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn surface(items: Vec<Item>) -> crate::surface::Surface {
+        let mut surface = crate::surface::Surface::new();
+        for item in items {
+            surface.push(item);
+        }
+        surface
+    }
+
+    /// A reference the language server resolved to `path:line`.
+    fn resolved(name: &str, (line, column): (u32, u32), path: &str, at: u32) -> TypeRef {
+        let mut reference = TypeRef::displayed(name, crate::item::Position { line, column });
+        reference.definition = Some(Definition {
+            path: PathBuf::from(path),
+            line: crate::item::Line(at),
+        });
+        reference
     }
 
     /// A review compared the way `absolem main` compares it.
@@ -2119,11 +2367,20 @@ mod tests {
         )
     }
 
+    /// What the background build sends: a review and an index in hand.
+    fn navigation(review: &[FileChange], index: TypeIndex) -> Navigation {
+        Navigation {
+            review: review.to_vec(),
+            index,
+        }
+    }
+
     #[test]
     fn tab_waits_for_an_index_still_being_built() {
         let mut app = expandable_app();
         app.viewport_height = 20;
         let index = std::mem::take(&mut app.index);
+        let review = app.review.clone();
         app.rerender();
         assert_eq!(app.expandable, vec![false, false]);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2131,7 +2388,7 @@ mod tests {
         app.take_index(false);
         assert!(app.pending_index.is_some());
 
-        tx.send(index).unwrap();
+        tx.send(navigation(&review, index)).unwrap();
         app.cursor = 1;
         assert_eq!(app.toggle_expand(), None);
         assert!(app.pending_index.is_none());
@@ -2145,11 +2402,11 @@ mod tests {
         app.rerender();
         let (tx, rx) = std::sync::mpsc::channel();
         app.pending_index = Some(rx);
-        tx.send(index).unwrap();
+        tx.send(navigation(&app.review.clone(), index)).unwrap();
         app.take_index(false);
         assert_eq!(app.expandable, vec![false, true]);
 
-        let (tx, rx) = std::sync::mpsc::channel::<TypeIndex>();
+        let (tx, rx) = std::sync::mpsc::channel::<Navigation>();
         app.pending_index = Some(rx);
         drop(tx);
         app.take_index(false);
@@ -2168,7 +2425,7 @@ mod tests {
         let texts: Vec<String> = app.lines.iter().map(text).collect();
         // One Tab, one level: the definition header only, members
         // collapsed behind their own Tab.
-        assert_eq!(texts[2], "      ▸ type Client struct  · f.go:1");
+        assert_eq!(texts[2], "      ▸ type Client struct  · f.go:1 (by name)");
         assert_eq!(app.lines.len(), 3);
         assert_eq!(app.stops.len(), 3);
         // The header row is a stop with a jump of its own; the cursor
@@ -2228,14 +2485,17 @@ mod tests {
         // Expand the review row: Node's definition unfolds.
         app.cursor = 1;
         assert_eq!(app.toggle_expand(), None);
-        assert_eq!(text(&app.lines[2]), "      ▸ type Node struct  · f.go:1");
+        assert_eq!(
+            text(&app.lines[2]),
+            "      ▸ type Node struct  · f.go:1 (by name)"
+        );
         // The unfolded Node row is itself expandable (it refs Edge).
         app.cursor = 2;
         assert!(app.expandable[2]);
         assert_eq!(app.toggle_expand(), None);
         assert_eq!(
             text(&app.lines[3]),
-            "          ▸ type Edge struct  · f.go:1"
+            "          ▸ type Edge struct  · f.go:1 (by name)"
         );
         // Expanding Edge: the ref back to Node is already on this row's
         // path, so it renders as a cycle note; Weight unfolds normally.
@@ -2244,7 +2504,7 @@ mod tests {
         assert_eq!(text(&app.lines[4]), "              ↺ Node (cycle)");
         assert_eq!(
             text(&app.lines[5]),
-            "              ▸ type Weight float64  · f.go:1"
+            "              ▸ type Weight float64  · f.go:1 (by name)"
         );
         // The cursor stayed on the Edge row through the re-render.
         assert_eq!(app.cursor, 3);
@@ -2258,6 +2518,21 @@ mod tests {
         let mut input = InputState::default();
         assert_eq!(input.feed(KeyCode::Char('g'), false), None);
         assert_eq!(input.feed(KeyCode::Char('r'), false), Some(Motion::Usages));
+        assert_eq!(input.feed(KeyCode::Char('g'), false), None);
+        assert_eq!(
+            input.feed(KeyCode::Char('g'), false),
+            Some(Motion::First(None))
+        );
+    }
+
+    #[test]
+    fn input_decodes_gd_as_definition_and_keeps_gg_working() {
+        let mut input = InputState::default();
+        assert_eq!(input.feed(KeyCode::Char('g'), false), None);
+        assert_eq!(
+            input.feed(KeyCode::Char('d'), false),
+            Some(Motion::Definition)
+        );
         assert_eq!(input.feed(KeyCode::Char('g'), false), None);
         assert_eq!(
             input.feed(KeyCode::Char('g'), false),
@@ -2298,7 +2573,7 @@ mod tests {
         // Row 0 header, 1 the ~ row, 2 its was: line, 3 the user.
         assert_eq!(
             text(&app.lines[3]),
-            "      ◂ func Connect() *Client  · f.go:1"
+            "      ◂ func Connect() *Client  · f.go:1 (by name)"
         );
         // The usage row is a stop with a jump of its own.
         assert_eq!(app.stops.len(), 3);
@@ -2323,6 +2598,198 @@ mod tests {
         app.cursor = 0; // the file header
         assert!(app.toggle_expand().is_some());
         assert_eq!(app.lines.len(), 2);
+    }
+
+    #[test]
+    fn a_resolved_edge_follows_the_server_not_the_name() {
+        // Two types named Client, in different packages; the reference in
+        // a third file resolved to the second one.
+        let mut first = item("Client", "type Client struct");
+        first.id.kind = Kind::Struct;
+        first.id.path = PathBuf::from("first/client.go");
+        first.line = crate::item::Line(3);
+        let mut second = item("Client", "type Client struct");
+        second.id.kind = Kind::Struct;
+        second.id.path = PathBuf::from("second/client.go");
+        second.line = crate::item::Line(7);
+        let index = TypeIndex::build(&[surface(vec![first]), surface(vec![second])]);
+
+        let mut run = item("Run", "func Run(c Client)");
+        run.id.path = PathBuf::from("main.go");
+        run.refs = vec![resolved("Client", (4, 12), "second/client.go", 7)];
+        let mut app = App::new(
+            &[changed("main.go", vec![added(run)])],
+            ANALYZED,
+            RANGE,
+            index,
+        );
+        app.viewport_height = 20;
+
+        // `gd` unfolds and lands on the definition the server named.
+        app.cursor = 1;
+        assert_eq!(app.goto_definition(), None);
+        assert_eq!(app.cursor, 2);
+        let row = text(&app.lines[2]);
+        assert_eq!(row, "      ▸ type Client struct  · second/client.go:7");
+        assert!(!row.contains("by name"), "a resolved edge is not a guess");
+    }
+
+    #[test]
+    fn a_definition_outside_the_tree_is_a_row_that_goes_there() {
+        let mut run = item("Run", "func Run(r Reader)");
+        run.id.path = PathBuf::from("main.go");
+        run.refs = vec![resolved(
+            "io.Reader",
+            (4, 12),
+            "/usr/local/go/src/io/io.go",
+            86,
+        )];
+        let mut app = App::new(
+            &[changed("main.go", vec![added(run)])],
+            ANALYZED,
+            RANGE,
+            TypeIndex::default(),
+        );
+        app.viewport_height = 20;
+        app.cursor = 1;
+        assert_eq!(app.goto_definition(), None);
+        assert_eq!(
+            text(&app.lines[2]),
+            "      ↗ io.Reader  · /usr/local/go/src/io/io.go:86"
+        );
+        // A real place to go, no shape to unfold: the row is a stop whose
+        // jump leaves the reviewed tree.
+        let target = app.jumps[2].as_ref().unwrap();
+        assert_eq!(target.path, PathBuf::from("/usr/local/go/src/io/io.go"));
+        assert_eq!(target.line, crate::item::Line(86));
+        assert!(!app.expandable[2]);
+        assert!(app.paths[2].is_none());
+    }
+
+    #[test]
+    fn gr_inverts_resolved_edges_instead_of_names() {
+        // Two functions named Open in different packages reference a type
+        // named Client; only one resolves to this package's Client.
+        let mut client = item("Client", "type Client struct");
+        client.id.kind = Kind::Struct;
+        client.id.path = PathBuf::from("a/client.go");
+        client.line = crate::item::Line(4);
+
+        let mut ours = item("Open", "func Open() *Client");
+        ours.id.path = PathBuf::from("b/open.go");
+        ours.line = crate::item::Line(7);
+        ours.refs = vec![resolved("Client", (7, 20), "a/client.go", 4)];
+
+        let mut theirs = item("Open", "func Open() *Client");
+        theirs.id.path = PathBuf::from("c/open.go");
+        theirs.line = crate::item::Line(2);
+        theirs.refs = vec![resolved("Client", (2, 20), "c/client.go", 9)];
+
+        // A third package's use the server did not place: it may or may
+        // not be this Client, so it is listed and marked as the guess it
+        // is rather than dropped or presented as fact.
+        let mut unplaced = item("Warm", "func Warm(c Client)");
+        unplaced.id.path = PathBuf::from("d/warm.go");
+        unplaced.line = crate::item::Line(3);
+        unplaced.refs = vec![TypeRef::displayed(
+            "Client",
+            crate::item::Position {
+                line: 3,
+                column: 18,
+            },
+        )];
+
+        let index = TypeIndex::build(&[
+            surface(vec![client.clone()]),
+            surface(vec![ours]),
+            surface(vec![theirs]),
+            surface(vec![unplaced]),
+        ]);
+        let mut app = App::new(
+            &[changed(
+                "a/client.go",
+                vec![modified(item("Client", "type Client struct"), client)],
+            )],
+            ANALYZED,
+            RANGE,
+            index,
+        );
+        app.viewport_height = 20;
+        app.cursor = 1;
+        assert!(app.referenced[1]);
+        assert_eq!(app.toggle_usages(), None);
+        let texts: Vec<String> = app.lines.iter().map(text).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|line| line == "      ◂ func Open() *Client  · b/open.go:7"),
+            "the resolved user, unmarked: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|line| line.contains("c/open.go")),
+            "a matching name that resolved elsewhere is not a user"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|line| line == "      ◂ func Warm(c Client)  · d/warm.go:3 (by name)"),
+            "an unresolved edge is shown, marked as a guess: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn gd_lands_on_the_first_definition_row_and_stops_when_there_is_none() {
+        let mut app = expandable_app();
+        app.viewport_height = 20;
+        app.cursor = 1;
+        assert_eq!(app.goto_definition(), None);
+        assert_eq!(app.cursor, 2);
+        assert_eq!(
+            text(&app.lines[2]),
+            "      ▸ type Client struct  · f.go:1 (by name)"
+        );
+
+        // Client has members but no references: nothing further to follow,
+        // and the cursor stays where it is.
+        assert_eq!(
+            app.goto_definition(),
+            Some(" nothing to follow here ".to_owned())
+        );
+        assert_eq!(app.cursor, 2);
+
+        // A file header leads nowhere.
+        app.cursor = 0;
+        assert!(app.goto_definition().is_some());
+    }
+
+    #[test]
+    fn resolved_definition_rows_are_jumpable_and_count_as_expandable() {
+        let mut run = item("Run", "func Run(c Client)");
+        run.id.path = PathBuf::from("main.go");
+        run.refs = vec![resolved("Client", (4, 12), "second/client.go", 7)];
+        let mut client = item("Client", "type Client struct");
+        client.id.kind = Kind::Struct;
+        client.id.path = PathBuf::from("second/client.go");
+        client.line = crate::item::Line(7);
+        let index = TypeIndex::build(&[surface(vec![client])]);
+        let mut app = App::new(
+            &[changed("main.go", vec![added(run)])],
+            ANALYZED,
+            RANGE,
+            index,
+        );
+        app.viewport_height = 20;
+        assert!(app.expandable[1], "a resolved edge is worth unfolding");
+        app.cursor = 1;
+        assert_eq!(app.toggle_expand(), None);
+        // The definition row jumps to its own declaration site.
+        assert_eq!(
+            app.jumps[2].as_ref().unwrap(),
+            &JumpTarget {
+                path: PathBuf::from("second/client.go"),
+                line: crate::item::Line(7),
+            }
+        );
     }
 
     #[test]

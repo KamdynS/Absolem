@@ -230,10 +230,10 @@ fn run(cli: &Cli) -> Result<()> {
     let (mut review, unparseable) =
         build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
 
-    // Only the JSON frontend consumes reference edges, so only it asks
-    // for resolution — against the review it will print, not the whole
-    // tree. The other frontends render shape, and the TUI's first frame
-    // stays free of anything that shells out.
+    // Only the JSON frontend reports resolution against the review, so
+    // only it asks here — against the review it will print, not the whole
+    // tree. The TUI resolves the head-wide index in the background instead
+    // (below), so its first frame still shells out to nothing.
     let semantic = if cli.output_mode() == OutputMode::Json {
         let mut semantic = open_semantic(&git, &base_rev, &range.head, &source_files, &review);
         semantic.resolve(&mut review, &base_paths, resolvable);
@@ -275,17 +275,16 @@ fn run(cli: &Cli) -> Result<()> {
         }
         OutputMode::Interactive => {
             // The review paints first; the index lands while it is open.
-            let (index_tx, index_rx) = std::sync::mpsc::channel();
-            let index_git = RealGit::new(repo_root.clone());
+            // The index pass is the only thing on this path that shells
+            // out, and it runs here, off the frame.
+            let (nav_tx, nav_rx) = std::sync::mpsc::channel();
+            let nav_git = RealGit::new(repo_root.clone());
             let head = range.head.clone();
+            let reviewed = review.clone();
             std::thread::spawn(move || {
-                let index = Registry::with_defaults().map_or_else(
-                    |_| TypeIndex::default(),
-                    |mut registry| build_type_index(&index_git, &mut registry, &head),
-                );
-                let _ = index_tx.send(index);
+                let _ = nav_tx.send(build_navigation(&nav_git, &head, &reviewed));
             });
-            tui::run(&review, &meta, index_rx, &RealEditor::from_env(repo_root))
+            tui::run(&review, &meta, nav_rx, &RealEditor::from_env(repo_root))
                 .context("interactive view failed")?;
         }
     }
@@ -468,17 +467,21 @@ fn build_review(
     Ok((review, unparseable))
 }
 
-/// Extracts every supported file at `head` into the index the TUI
-/// resolves type expansions against. Best-effort by design: a file that
-/// fails to read or parse is skipped, never fatal — the index only
-/// powers an optional affordance, not the review itself.
-fn build_type_index(git: &impl GitRepo, registry: &mut Registry, head: &Rev) -> TypeIndex {
+/// Extracts every supported file at `head` into the surfaces the TUI's
+/// index is built from. Best-effort by design: a tree that cannot be
+/// listed or read indexes nothing, and one unparseable file is skipped
+/// rather than failing the index — it only powers an optional
+/// affordance, not the review itself.
+fn head_surfaces(git: &impl GitRepo, head: &Rev) -> Vec<Surface> {
+    let Ok(mut registry) = Registry::with_defaults() else {
+        return Vec::new();
+    };
     let Ok(files) = git.ls_files(head) else {
-        return TypeIndex::default();
+        return Vec::new();
     };
     let supported: Vec<_> = files.into_iter().filter(|p| registry.supports(p)).collect();
     let Ok(sources) = git.read_many(head, &supported) else {
-        return TypeIndex::default();
+        return Vec::new();
     };
     let mut surfaces = Vec::new();
     for (path, source) in supported.iter().zip(sources) {
@@ -489,7 +492,25 @@ fn build_type_index(git: &impl GitRepo, registry: &mut Registry, head: &Rev) -> 
             surfaces.push(surface);
         }
     }
-    TypeIndex::build(&surfaces)
+    surfaces
+}
+
+/// The head-wide index the TUI navigates: the tree at head parsed, then
+/// its edges resolved through the user's `gopls` — in this background
+/// thread, never on the first frame. The review's head rows take the same
+/// definitions, so a row's `Tab` and the index's inverse agree on where an
+/// edge points. A server that cannot open leaves both the name tier the
+/// TUI had before and every row marked as a guess.
+fn build_navigation(git: &impl GitRepo, head: &Rev, review: &[FileChange]) -> tui::Navigation {
+    let mut surfaces = head_surfaces(git, head);
+    let edges = gopls::Gopls::open(git, head).map_or_else(
+        |_| resolve::Edges::new(),
+        |mut resolver| resolve::resolve_edges(&mut resolver, &mut surfaces, resolvable),
+    );
+    tui::Navigation {
+        review: resolve::apply_edges(review, &edges),
+        index: TypeIndex::build(&surfaces),
+    }
 }
 
 /// What one side of a changed file yielded: a parsed `Surface`, or a
