@@ -54,6 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signature is gone from all four frontends; `--json`'s `signature`
   carries the verbatim declaration text instead (schema unchanged).
 
+### Fixed
+
+- A Rust file that takes a reference to a binding named `raw` — `&raw`,
+  `&raw[0..4]` — parses and reviews instead of reporting as unparseable.
+  The grammar looks past `&raw` before deciding it starts a raw-pointer
+  expression. Absolem carries tree-sitter-rust 0.24.2 for it, which needs
+  tree-sitter 0.25.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

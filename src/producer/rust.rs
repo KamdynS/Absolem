@@ -646,6 +646,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_binding_named_raw_used_by_reference_parses() {
+        // tree-sitter-rust before 0.24 read every `&raw` as the start of a
+        // raw-pointer expression, so a file taking a reference to a binding
+        // named `raw` was a syntax error (tree-sitter-rust#277, fixed by
+        // tree-sitter-rust#288).
+        let item = only(concat!(
+            "fn ls_files(raw: &str) -> Vec<&str> {\n",
+            "    let head = &raw[0..4];\n",
+            "    let whole = &raw;\n",
+            "    let ptr = unsafe { &raw const raw };\n",
+            "    whole.split('\\0').chain(head).collect()\n",
+            "}\n",
+        ));
+        assert_eq!(item.id.kind, Kind::Function);
+        assert_eq!(item.id.name, "ls_files");
+        assert_eq!(item.signature, "fn ls_files(raw: &str) -> Vec<&str> {");
+        assert_eq!(item.footer.as_deref(), Some("}"));
+    }
+
     fn only(source: &str) -> Item {
         let items = extract(source);
         assert_eq!(items.len(), 1, "expected exactly one item: {items:?}");
