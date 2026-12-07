@@ -99,17 +99,33 @@ pub(crate) fn empty_note(coverage: Coverage) -> String {
     }
 }
 
+/// Changes counted by status, down every level of nesting.
+#[derive(Default)]
+struct Tally {
+    added: usize,
+    modified: usize,
+    removed: usize,
+}
+
+impl Tally {
+    fn add(&mut self, view: &ItemView) {
+        match view.status {
+            ItemStatus::Added => self.added += 1,
+            ItemStatus::Modified { .. } => self.modified += 1,
+            ItemStatus::Removed => self.removed += 1,
+            ItemStatus::Unchanged => {}
+        }
+        for member in &view.members {
+            self.add(member);
+        }
+    }
+}
+
 /// The review's one-line summary, `5 files · +12 ~3 -4`, shared by the
 /// frontends' titles. A deleted file's items are tallied as removed.
 pub(crate) fn summarize(review: &[FileChange]) -> String {
-    let (mut added, mut modified, mut removed) = (0usize, 0usize, 0usize);
     let mut unparseable = 0;
-    let mut tally = |view: &ItemView| match view.status {
-        ItemStatus::Added => added += 1,
-        ItemStatus::Modified { .. } => modified += 1,
-        ItemStatus::Removed => removed += 1,
-        ItemStatus::Unchanged => {}
-    };
+    let mut tally = Tally::default();
     for file in review {
         let (FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset)) = &file.kind
         else {
@@ -117,15 +133,15 @@ pub(crate) fn summarize(review: &[FileChange]) -> String {
             continue;
         };
         for block in &changeset.blocks {
-            tally(block);
-            for member in &block.members {
-                tally(member);
-            }
+            tally.add(block);
         }
     }
     let files = review.len();
     let plural = if files == 1 { "file" } else { "files" };
-    let summary = format!("{files} {plural} · +{added} ~{modified} -{removed}");
+    let summary = format!(
+        "{files} {plural} · +{} ~{} -{}",
+        tally.added, tally.modified, tally.removed
+    );
     if unparseable == 0 {
         summary
     } else {
@@ -331,6 +347,23 @@ mod tests {
             render(&review),
             "UNPARSEABLE broken.go\n  absolem could not parse this file; its API surface is unknown\n"
         );
+    }
+
+    #[test]
+    fn summary_counts_members_nested_inside_a_module() {
+        let mut field = leaf(ItemStatus::Added, "inner::S::x", Kind::Field, "x: u8,");
+        field.item.placement = Placement::Body;
+        let mut block = leaf(ItemStatus::Added, "inner", Kind::Module, "mod inner {");
+        let mut s = leaf(
+            ItemStatus::Added,
+            "inner::S",
+            Kind::Struct,
+            "pub struct S {",
+        );
+        s.members = vec![field];
+        block.members = vec![s];
+        let review = vec![changed("a.rs", vec![block])];
+        assert_eq!(summarize(&review), "1 file · +3 ~0 -0");
     }
 
     #[test]

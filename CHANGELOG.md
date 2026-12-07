@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `3 files · +2 ~4 -1 · origin/main...HEAD`.
 - A removed composite keeps the members it took with it, one level
   down, so a deleted type shows its fields, variants, and methods.
+- Rust items declared inside an inline `mod { … }` block are extracted
+  under the module path Rust names them by (`inner::Thing`) and render
+  inside the module's braces. The module is an item of its own, so one
+  added or removed shows as such.
 
 ### Changed
 
