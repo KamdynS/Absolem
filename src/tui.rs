@@ -20,6 +20,8 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -245,6 +247,8 @@ struct App {
     review: Vec<FileChange>,
     /// The head-wide index expansions resolve against.
     index: TypeIndex,
+    /// Where `index` arrives from while it is still being built.
+    pending_index: Option<Receiver<TypeIndex>>,
     /// Rows whose expansion is currently open, by identity — positions
     /// shift as rows unfold, identities don't.
     expanded: HashSet<RowPath>,
@@ -277,6 +281,7 @@ impl App {
         let mut app = Self {
             review: review.to_vec(),
             index,
+            pending_index: None,
             expanded: HashSet::new(),
             usages_open: HashSet::new(),
             lines: Vec::new(),
@@ -335,9 +340,33 @@ impl App {
         self.scroll_to_cursor();
     }
 
+    /// Installs the type index once its build delivers it. `wait`
+    /// blocks until then, for the keys that need it; otherwise only a
+    /// finished index is taken. A build that died leaves the index empty.
+    fn take_index(&mut self, wait: bool) {
+        let Some(pending) = &self.pending_index else {
+            return;
+        };
+        let received = if wait {
+            pending.recv().ok()
+        } else {
+            match pending.try_recv() {
+                Ok(index) => Some(index),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        self.pending_index = None;
+        if let Some(index) = received {
+            self.index = index;
+            self.rerender();
+        }
+    }
+
     /// `Tab`: toggles the cursor row's expansion. Returns a footer
     /// notice when there is nothing to expand.
     fn toggle_expand(&mut self) -> Option<String> {
+        self.take_index(true);
         if !self.expandable.get(self.cursor).copied().unwrap_or(false) {
             return Some(" nothing to expand here ".to_owned());
         }
@@ -354,6 +383,7 @@ impl App {
     /// `gr`: toggles the cursor row's used-by list. Returns a footer
     /// notice when nothing references the item.
     fn toggle_usages(&mut self) -> Option<String> {
+        self.take_index(true);
         if !self.referenced.get(self.cursor).copied().unwrap_or(false) {
             return Some(" nothing references this item ".to_owned());
         }
@@ -1044,14 +1074,18 @@ fn summarize(review: &[FileChange]) -> String {
 /// pumps key events, and restores the terminal on the way out.
 pub(crate) fn run(
     review: &[FileChange],
-    index: TypeIndex,
+    index: Receiver<TypeIndex>,
     editor: &impl EditorLauncher,
 ) -> io::Result<()> {
+    let mut app = App::new(review, TypeIndex::default());
+    app.pending_index = Some(index);
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, &mut App::new(review, index), editor);
+    let result = event_loop(&mut terminal, &mut app, editor);
     ratatui::restore();
     result
 }
+
+const INDEX_POLL: Duration = Duration::from_millis(50);
 
 const HELP: &str =
     " j/k move · {/} files · / search · n/N matches · ⇥ expand · gr references · ↵ edit · q quit ";
@@ -1072,6 +1106,14 @@ fn event_loop(
             notice.take().unwrap_or_else(|| HELP.to_owned())
         };
         terminal.draw(|frame| draw(frame, app, &footer))?;
+        // While the index builds, idle time checks for it and repaints
+        // once it lands, so the rows it makes expandable show at once.
+        while app.pending_index.is_some() && !event::poll(INDEX_POLL)? {
+            app.take_index(false);
+            if app.pending_index.is_none() {
+                terminal.draw(|frame| draw(frame, app, &footer))?;
+            }
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -1668,6 +1710,43 @@ mod tests {
         let mut connect = item("Connect", "func Connect() *Client");
         connect.refs = vec![crate::item::TypeRef("Client".into())];
         App::new(&[changed("a.go", vec![added(connect)])], index)
+    }
+
+    #[test]
+    fn tab_waits_for_an_index_still_being_built() {
+        let mut app = expandable_app();
+        app.viewport_height = 20;
+        let index = std::mem::take(&mut app.index);
+        app.rerender();
+        assert_eq!(app.expandable, vec![false, false]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_index = Some(rx);
+        app.take_index(false);
+        assert!(app.pending_index.is_some());
+
+        tx.send(index).unwrap();
+        app.cursor = 1;
+        assert_eq!(app.toggle_expand(), None);
+        assert!(app.pending_index.is_none());
+        assert_eq!(app.expandable, vec![false, true, true]);
+    }
+
+    #[test]
+    fn an_idle_check_installs_a_finished_index_and_survives_a_dead_build() {
+        let mut app = expandable_app();
+        let index = std::mem::take(&mut app.index);
+        app.rerender();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_index = Some(rx);
+        tx.send(index).unwrap();
+        app.take_index(false);
+        assert_eq!(app.expandable, vec![false, true]);
+
+        let (tx, rx) = std::sync::mpsc::channel::<TypeIndex>();
+        app.pending_index = Some(rx);
+        drop(tx);
+        app.take_index(false);
+        assert!(app.pending_index.is_none());
     }
 
     #[test]

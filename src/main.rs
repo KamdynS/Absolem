@@ -203,8 +203,18 @@ fn run(cli: &Cli) -> Result<()> {
             markdown::render_markdown(&mut out, &review)?;
         }
         OutputMode::Interactive => {
-            let index = build_type_index(&git, &mut registry, &range.head);
-            tui::run(&review, index, &RealEditor::from_env(repo_root))
+            // The review paints first; the index lands while it is open.
+            let (index_tx, index_rx) = std::sync::mpsc::channel();
+            let index_git = RealGit::new(repo_root.clone());
+            let head = range.head.clone();
+            std::thread::spawn(move || {
+                let index = Registry::with_defaults().map_or_else(
+                    |_| TypeIndex::default(),
+                    |mut registry| build_type_index(&index_git, &mut registry, &head),
+                );
+                let _ = index_tx.send(index);
+            });
+            tui::run(&review, index_rx, &RealEditor::from_env(repo_root))
                 .context("interactive view failed")?;
         }
     }
@@ -337,12 +347,13 @@ fn build_type_index(git: &impl GitRepo, registry: &mut Registry, head: &Rev) -> 
         return TypeIndex::default();
     };
     let supported: Vec<_> = files.into_iter().filter(|p| registry.supports(p)).collect();
+    let Ok(sources) = git.read_many(head, &supported) else {
+        return TypeIndex::default();
+    };
     let mut surfaces = Vec::new();
-    for path in &supported {
-        let Some(producer) = registry.for_path(path) else {
-            continue;
-        };
-        if let Ok(source) = git.read_at(head, path)
+    for (path, source) in supported.iter().zip(sources) {
+        if let Some(source) = source
+            && let Some(producer) = registry.for_path(path)
             && let Ok(surface) = producer.extract(path, &source)
         {
             surfaces.push(surface);
@@ -483,6 +494,10 @@ mod tests {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| GitError::UnexpectedOutput(format!("no content for {key}")))
+        }
+
+        fn read_many(&self, rev: &Rev, paths: &[PathBuf]) -> Result<Vec<Option<String>>, GitError> {
+            Ok(paths.iter().map(|p| self.read_at(rev, p).ok()).collect())
         }
 
         fn ls_files(&self, _rev: &Rev) -> Result<Vec<PathBuf>, GitError> {

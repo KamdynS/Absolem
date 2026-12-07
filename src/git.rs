@@ -1,8 +1,9 @@
 //! The `GitRepo` capability and its real shell-out-to-`git` implementation.
 
 use std::fmt;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GitError {
@@ -102,6 +103,11 @@ pub(crate) trait GitRepo {
     /// Read the contents of `path` at `rev` — a committed ref or the
     /// working tree.
     fn read_at(&self, rev: &Rev, path: &Path) -> Result<String, GitError>;
+
+    /// Read every path at `rev`, in order; a path that is not a file
+    /// there comes back `None`. For bulk reads like the type index,
+    /// where one subprocess per file would dominate the run time.
+    fn read_many(&self, rev: &Rev, paths: &[PathBuf]) -> Result<Vec<Option<String>>, GitError>;
 
     /// Every file in the tree at `rev`, repo-relative. Feeds the
     /// head-wide type index that resolves `TypeRef`s by name.
@@ -238,6 +244,56 @@ impl GitRepo for RealGit {
         }
     }
 
+    /// A committed ref is read through one `git cat-file --batch`. The
+    /// rev travels on stdin, never as an argument, so it cannot be taken
+    /// for an option; a path with a newline would break the line
+    /// protocol and is skipped as unreadable.
+    fn read_many(&self, rev: &Rev, paths: &[PathBuf]) -> Result<Vec<Option<String>>, GitError> {
+        let Rev::Ref(name) = rev else {
+            return Ok(paths.iter().map(|p| self.read_at(rev, p).ok()).collect());
+        };
+        let specs: Vec<Option<String>> = paths
+            .iter()
+            .map(|p| format!("{name}:{}", p.display()))
+            .map(|spec| (!spec.contains('\n')).then_some(spec))
+            .collect();
+        let mut requests = String::new();
+        for spec in specs.iter().flatten() {
+            requests.push_str(spec);
+            requests.push('\n');
+        }
+        let mut child = Command::new("git")
+            .args(["cat-file", "--batch"])
+            .current_dir(&self.repo_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(GitError::UnexpectedOutput(
+                "cat-file pipes unavailable".into(),
+            ));
+        };
+        // Written from a second thread: git answers while it reads, and
+        // a full stdout pipe would otherwise stall both sides.
+        let parsed = std::thread::scope(|s| {
+            s.spawn(move || stdin.write_all(requests.as_bytes()));
+            parse_batch(BufReader::new(stdout), specs.iter().flatten().count())
+        });
+        let status = child.wait()?;
+        let mut blobs = parsed?.into_iter();
+        if !status.success() {
+            return Err(GitError::GitFailed {
+                status: status.code().unwrap_or(-1),
+                stderr: "cat-file --batch failed".into(),
+            });
+        }
+        Ok(specs
+            .iter()
+            .map(|spec| spec.as_ref().and_then(|_| blobs.next().flatten()))
+            .collect())
+    }
+
     fn ls_files(&self, rev: &Rev) -> Result<Vec<PathBuf>, GitError> {
         let raw = match rev {
             Rev::Ref(name) => self.run_checked(&[
@@ -276,6 +332,37 @@ fn failure(output: &std::process::Output) -> GitError {
         status: output.status.code().unwrap_or(-1),
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     }
+}
+
+/// Parses `count` responses from `git cat-file --batch`: a found
+/// object is `<oid> <type> <size>\n<content>\n`, anything else one
+/// line ending in `missing` or `ambiguous`. Only blobs are files.
+fn parse_batch(mut out: impl BufRead, count: usize) -> Result<Vec<Option<String>>, GitError> {
+    let mut contents = Vec::with_capacity(count);
+    let mut header = Vec::new();
+    for _ in 0..count {
+        header.clear();
+        if out.read_until(b'\n', &mut header)? == 0 {
+            return Err(GitError::UnexpectedOutput(
+                "cat-file --batch ended early".into(),
+            ));
+        }
+        let header = String::from_utf8_lossy(&header);
+        let mut fields = header.trim_end().rsplitn(3, ' ');
+        let (Some(size), Some(kind)) = (fields.next(), fields.next()) else {
+            contents.push(None);
+            continue;
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            contents.push(None);
+            continue;
+        };
+        let mut body = vec![0; size + 1];
+        out.read_exact(&mut body)?;
+        body.pop();
+        contents.push((kind == "blob").then(|| String::from_utf8_lossy(&body).into_owned()));
+    }
+    Ok(contents)
 }
 
 /// Parses `git diff --name-status -z` output. With `-z`, fields are
@@ -395,6 +482,21 @@ mod tests {
     #[test]
     fn empty_input_yields_empty_list() {
         assert_eq!(parse_name_status("").unwrap(), []);
+    }
+
+    #[test]
+    fn parses_batch_blobs_and_skips_missing_and_non_blobs() {
+        let out = "aaa blob 5\nhello\nHEAD:gone.go missing\nbbb tree 3\nxyz\nccc blob 0\n\n";
+        assert_eq!(
+            parse_batch(out.as_bytes(), 4).unwrap(),
+            vec![Some("hello".into()), None, None, Some(String::new())]
+        );
+    }
+
+    #[test]
+    fn batch_cut_short_is_an_error() {
+        assert!(parse_batch(&b"aaa blob 5\nhello\n"[..], 2).is_err());
+        assert!(parse_batch(&b"aaa blob 9\nhello\n"[..], 1).is_err());
     }
 
     #[test]
