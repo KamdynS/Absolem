@@ -340,6 +340,69 @@ fn a_removed_type_lists_the_members_it_took() {
     assert_eq!(client["members"][1]["status"], "removed");
 }
 
+/// Whether the machine has the Go language server the semantic tier
+/// needs. The end-to-end suite runs everywhere, so the gopls tests skip
+/// rather than fail where it is not installed.
+fn gopls_present() -> bool {
+    Command::new("gopls")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn a_go_review_resolves_type_references_through_gopls() {
+    if !gopls_present() {
+        return;
+    }
+    let repo = ScratchRepo::new();
+    repo.write("go.mod", "module example.com/demo\n\ngo 1.22\n");
+    repo.write(
+        "store/store.go",
+        "package store\n\ntype Client struct {\n\taddr string\n}\n",
+    );
+    repo.write(
+        "client.go",
+        "package client\n\nimport \"example.com/demo/store\"\n\nfunc Dial() *store.Client { return nil }\n",
+    );
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write(
+        "client.go",
+        "package client\n\nimport \"example.com/demo/store\"\n\nfunc Dial(addr string) *store.Client { return nil }\n",
+    );
+    repo.commit("take an address");
+    let doc: serde_json::Value = serde_json::from_str(&repo.absolem(&["main", "--json"])).unwrap();
+    assert_eq!(doc["tier"], "semantic");
+    assert_eq!(doc["resolution"]["refs"], doc["resolution"]["resolved"]);
+    let dial = &doc["files"][0]["items"][0];
+    assert_eq!(dial["name"], "Dial");
+    // The edge points at the definition, not at the name as written.
+    assert_eq!(dial["refs"], serde_json::json!(["store.Client"]));
+    assert_eq!(
+        dial["resolved"],
+        serde_json::json!([{ "name": "store.Client", "path": "store/store.go", "line": 3 }])
+    );
+}
+
+#[test]
+fn a_go_tree_without_a_module_stays_syntactic() {
+    let repo = ScratchRepo::new();
+    repo.write("client.go", "package client\n\ntype Client struct{}\n");
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write(
+        "client.go",
+        "package client\n\ntype Client struct{}\n\nfunc Dial() *Client { return nil }\n",
+    );
+    repo.commit("add Dial");
+    let doc: serde_json::Value = serde_json::from_str(&repo.absolem(&["main", "--json"])).unwrap();
+    assert_eq!(doc["tier"], "syntactic");
+    let dial = &doc["files"][0]["items"][0];
+    assert_eq!(dial["refs"], serde_json::json!(["Client"]));
+    assert!(dial.get("resolved").is_none());
+}
+
 #[test]
 fn json_output_is_schema_v3_with_review_metadata() {
     let repo = ScratchRepo::new();

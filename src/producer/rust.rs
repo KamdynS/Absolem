@@ -33,7 +33,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::item::{Block, Item, ItemId, Kind, Line, Placement, TypeRef};
 use crate::producer::{
-    Declaration, Producer, ProducerError, closing_line, declaration, parse_clean, shape,
+    Declaration, Producer, ProducerError, closing_line, declaration, parse_clean, position, shape,
     spans_lines,
 };
 use crate::surface::Surface;
@@ -50,34 +50,30 @@ fn collect_refs(
     exclude: &[&str],
 ) -> Vec<TypeRef> {
     let mut out: Vec<TypeRef> = Vec::new();
-    let mut push = |text: &str| {
+    let mut push = |node: Node<'_>| {
+        let text = &source[node.byte_range()];
         if text == "Self" || exclude.contains(&text) {
             return;
         }
-        if out.iter().all(|r| r.0 != text) {
-            out.push(TypeRef(text.to_owned()));
+        if out.iter().all(|r| r.name != text) {
+            out.push(TypeRef::displayed(text, position(node)));
         }
     };
-    collect_refs_into(node, source, cut, &mut push);
+    collect_refs_into(node, cut, &mut push);
     out
 }
 
-fn collect_refs_into(
-    node: Node<'_>,
-    source: &str,
-    cut: Option<usize>,
-    push: &mut impl FnMut(&str),
-) {
+fn collect_refs_into(node: Node<'_>, cut: Option<usize>, push: &mut impl FnMut(Node<'_>)) {
     if cut.is_some_and(|c| node.start_byte() >= c) {
         return;
     }
     if node.kind() == "type_identifier" {
-        push(&source[node.byte_range()]);
+        push(node);
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_refs_into(child, source, cut, push);
+        collect_refs_into(child, cut, push);
     }
 }
 
@@ -1022,10 +1018,10 @@ mod tests {
         assert_eq!(items[0].refs, []);
         // field `inner: T` — the generic is not a ref
         assert_eq!(items[1].refs, []);
-        let pool: Vec<&str> = items[2].refs.iter().map(|r| r.0.as_str()).collect();
+        let pool: Vec<&str> = items[2].refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(pool, vec!["Pool"]);
         assert_eq!(items[2].parent.as_deref(), Some("Client"));
-        let send: Vec<&str> = items[3].refs.iter().map(|r| r.0.as_str()).collect();
+        let send: Vec<&str> = items[3].refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(send, vec!["Message", "Result", "Ack", "SendError"]);
         assert_eq!(items[3].parent.as_deref(), Some("Client"));
     }
@@ -1037,10 +1033,10 @@ mod tests {
             "pub trait Reader {\n    fn read(&self) -> Chunk;\n}\n",
         ));
         assert_eq!(items[1].parent.as_deref(), Some("State"));
-        let variant_refs: Vec<&str> = items[1].refs.iter().map(|r| r.0.as_str()).collect();
+        let variant_refs: Vec<&str> = items[1].refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(variant_refs, vec!["Handle"]);
         assert_eq!(items[3].parent.as_deref(), Some("Reader"));
-        let method_refs: Vec<&str> = items[3].refs.iter().map(|r| r.0.as_str()).collect();
+        let method_refs: Vec<&str> = items[3].refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(method_refs, vec!["Chunk"]);
     }
 }
