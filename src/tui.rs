@@ -1276,7 +1276,7 @@ mod tests {
             text(&rendered.lines[0]),
             "No structural changes — the API surface is untouched."
         );
-        assert!(rendered.stops.is_empty());
+        assert_eq!(rendered.stops, [] as [u16; 0]);
     }
 
     #[test]
@@ -1945,7 +1945,7 @@ mod tests {
         app.search("func"); // matches [1,3,5]; first at/after 2 is stop 3
         assert_eq!(app.cursor, 3);
         app.search("nonexistent");
-        assert!(app.matches.is_empty());
+        assert_eq!(app.matches, [] as [usize; 0]);
         // No matches → cursor stays where the last search left it.
         assert_eq!(app.cursor, 3);
         app.next_match(); // no-op with no matches
@@ -1958,6 +1958,6 @@ mod tests {
         app.viewport_height = 20;
         app.search("func");
         app.search("");
-        assert!(app.matches.is_empty());
+        assert_eq!(app.matches, [] as [usize; 0]);
     }
 }

@@ -708,7 +708,7 @@ mod tests {
 
     #[test]
     fn empty_file_yields_empty_surface() {
-        assert!(extract("\n").is_empty());
+        assert_eq!(extract("\n"), []);
     }
 
     #[test]
@@ -726,9 +726,9 @@ mod tests {
             "impl<T> Client<T> {\n    pub fn send(&self, m: Message) -> Result<Ack, SendError> { todo!() }\n}\n",
         ));
         // struct header: no refs (T is its own generic, own name excluded)
-        assert!(items[0].refs.is_empty());
+        assert_eq!(items[0].refs, []);
         // field `inner: T` — the generic is not a ref
-        assert!(items[1].refs.is_empty());
+        assert_eq!(items[1].refs, []);
         let pool: Vec<&str> = items[2].refs.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(pool, vec!["Pool"]);
         assert_eq!(items[2].parent.as_deref(), Some("Client"));

@@ -453,7 +453,7 @@ mod tests {
         let cs = diff(&base, &Surface::new());
         // One removal row for the struct; the field is folded in.
         assert_eq!(statuses(&cs), vec![("S", "removed")]);
-        assert!(cs.blocks[0].members.is_empty());
+        assert_eq!(cs.blocks[0].members, []);
     }
 
     #[test]
@@ -531,7 +531,7 @@ mod tests {
             .collect();
         // Qualified references count by their final segment.
         assert_eq!(users, vec!["Connect", "Pool.client"]);
-        assert!(index.users_of("Nobody").is_empty());
+        assert_eq!(index.users_of("Nobody"), []);
     }
 
     #[test]
