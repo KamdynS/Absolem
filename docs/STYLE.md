@@ -62,8 +62,10 @@ backstopped by lints and dependency hygiene. It is binding regardless.
 ### 3.2 The capability seams
 
 The effectful seams are capability traits, owned by the code that consumes
-them. Two have landed — `GitRepo` (`RealGit` in `src/git.rs`) and
-`EditorLauncher` (`RealEditor` in `src/main.rs`); the rest are direction:
+them. Three have landed — `GitRepo` (`RealGit` in `src/git.rs`),
+`EditorLauncher` (`RealEditor` in `src/main.rs`), and `Resolver`
+(`Gopls` in `src/gopls.rs`, speaking LSP through `src/lsp.rs`); the rest
+are direction:
 
 - `Clock` — current time.
 - `FileSystem` — read / list.
@@ -129,11 +131,12 @@ disallowed-methods = [
 ]
 ```
 
-The only exemptions are the two effectful seams, each carrying an `#[allow]`
-with a `reason` where the real capability is implemented: `src/git.rs`
-(module-level) and the editor launcher in `src/main.rs` (item-level). The
-end-to-end suite allows them too, because exercising the real capabilities is
-its job. A third exemption is a design event — say why in the MR.
+The only exemptions are the effectful seams, each carrying an `#[allow]`
+with a `reason` where the real capability is implemented: `src/git.rs`,
+`src/gopls.rs` and `src/lsp.rs` (module-level), and the editor launcher in
+`src/main.rs` (item-level). The end-to-end suite allows them too, because
+exercising the real capabilities is its job. A further exemption is a
+design event — say why in the MR.
 
 Together with structural exclusion (§3.1.3), this gives three layers of
 enforcement: lints, disallowed lists, and reachability through the

@@ -15,6 +15,12 @@
 //! order a traversal happens to walk in, so identity holds when
 //! unrelated items move. Richer disambiguators can extend the type later
 //! without breaking the matching contract.
+//!
+//! A `TypeRef` carries the position the source writes it at, so a
+//! semantic producer can ask a language server what it resolves to and
+//! fill in `definition`. Nothing in item identity or shape depends on
+//! it: an edge is display and navigation, never what makes an item
+//! modified.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -31,12 +37,48 @@ impl fmt::Display for Line {
     }
 }
 
-/// A reference from an item's declaration to a type it uses, as written
-/// in the source (pointer/reference sugar stripped). A display name,
-/// not a resolved identity: consumers resolve it by name lookup where
-/// Surfaces aggregate.
+/// Where a name is written in a source file: a 1-based line and a
+/// 1-based byte column within it. Byte columns, not display columns,
+/// because that is what the producer's parse and the language server's
+/// protocol can both address.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Position {
+    pub(crate) line: u32,
+    pub(crate) column: u32,
+}
+
+/// The definition a `TypeRef` resolves to: where the language server
+/// says the referenced type is declared, within the tree that resolver
+/// read. Repo-root-relative for a definition inside the repository;
+/// absolute for one outside it — the standard library, a dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TypeRef(pub(crate) String);
+pub(crate) struct Definition {
+    pub(crate) path: PathBuf,
+    pub(crate) line: Line,
+}
+
+/// A reference from an item's declaration to a type it uses, as written
+/// in the source (pointer/reference sugar stripped), and where the
+/// source writes it. `definition` separates the tiers: `None` is the
+/// displayed tier — a name a producer saw, resolved no further; `Some`
+/// is the semantic tier — the item the name actually points to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TypeRef {
+    pub(crate) name: String,
+    pub(crate) at: Position,
+    pub(crate) definition: Option<Definition>,
+}
+
+impl TypeRef {
+    /// A reference as the source writes it, resolved no further.
+    pub(crate) fn displayed(name: impl Into<String>, at: Position) -> Self {
+        Self {
+            name: name.into(),
+            at,
+            definition: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Item {

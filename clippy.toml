@@ -2,8 +2,9 @@
 #
 # Pure code takes capabilities; real effects are constructed at the edges and
 # nowhere else. Clippy reports these paths wherever they appear. The only
-# exemptions are the two effectful seams — `src/git.rs` (the `git` subprocess
-# and worktree reads) and the editor launcher in `src/main.rs` — each marked
+# exemptions are the effectful seams — `src/git.rs` (the `git` subprocess and
+# worktree reads), `src/gopls.rs` and `src/lsp.rs` (the scratch checkout and
+# the language server), and the editor launcher in `src/main.rs` — each marked
 # with an `#[allow]` that explains itself, plus the end-to-end suite, which
 # exists to exercise the real capabilities.
 #

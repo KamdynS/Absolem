@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Go's reference graph resolves through your own `gopls`. With it on the
+  PATH, `--json` asks the language server where each type reference in
+  the review actually points, over a scratch checkout of both refs, and
+  reports the definition's path and line under a new per-item `resolved`
+  array. The document's `tier` is now `semantic` when every reference
+  edge resolved and `syntactic` otherwise, with a `resolution` block
+  saying how many did and why not. Without `gopls`, the document is
+  unchanged.
+- A `Resolver` capability and its `Gopls` implementation, speaking the
+  Language Server Protocol to `gopls serve` over stdio — one session per
+  ref, which answers a lookup in milliseconds where the `gopls
+  definition` CLI pays its startup on every one.
+- Go type parameters are no longer collected as type references; a
+  generic function's `T` is a parameter of the item, not a type it uses.
+  Rust already behaved this way.
 - `?` in the TUI unfolds the full keymap over the review, in the same
   order and vocabulary as the footer.
 - The TUI's title names what it compared and how much moved —

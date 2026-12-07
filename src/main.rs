@@ -2,15 +2,19 @@
 
 mod core;
 mod git;
+mod gopls;
 mod item;
 mod json;
 mod layout;
+mod lsp;
 mod markdown;
 mod producer;
 mod render;
+mod resolve;
 mod surface;
 mod tui;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -19,10 +23,11 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 
-use crate::core::{Coverage, FileChange, FileChangeKind, Tier, TypeIndex, diff};
+use crate::core::{Coverage, FileChange, FileChangeKind, TypeIndex, diff};
 use crate::git::{ChangeStatus, ChangedFile, DiffMode, GitError, GitRepo, RealGit, RefRange, Rev};
 use crate::item::Line;
 use crate::producer::{Producer, ProducerError, Registry};
+use crate::resolve::Semantic;
 use crate::surface::Surface;
 use crate::tui::EditorLauncher;
 
@@ -213,18 +218,43 @@ fn run(cli: &Cli) -> Result<()> {
     let mut registry = Registry::with_defaults().context("failed to initialize parsers")?;
     let (source_files, skipped) = split_supported(&registry, changed);
 
-    let (review, unparseable) =
+    // The path base content lives at, for the rows resolution has to
+    // ask about on the base side: across a rename that is the old path.
+    let base_paths: HashMap<PathBuf, PathBuf> = source_files
+        .iter()
+        .filter_map(|file| match &file.status {
+            ChangeStatus::Renamed { from } => Some((file.path.clone(), from.clone())),
+            _ => None,
+        })
+        .collect();
+    let (mut review, unparseable) =
         build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
+
+    // Only the JSON frontend consumes reference edges, so only it asks
+    // for resolution — against the review it will print, not the whole
+    // tree. The other frontends render shape, and the TUI's first frame
+    // stays free of anything that shells out.
+    let semantic = if cli.output_mode() == OutputMode::Json {
+        let mut semantic = open_semantic(&git, &base_rev, &range.head, &source_files, &review);
+        semantic.resolve(&mut review, &base_paths, resolvable);
+        semantic
+    } else {
+        Semantic::unasked()
+    };
     let coverage = Coverage {
         analyzed: source_files.len() - unparseable,
         skipped,
         unparseable,
     };
+    if let Some(note) = semantic.note() {
+        let _ = writeln!(std::io::stderr(), "absolem: {note}");
+    }
 
     let meta = render::ReviewMeta {
         absolem: env!("CARGO_PKG_VERSION"),
         range: &range,
-        tier: Tier::Syntactic,
+        tier: semantic.tier(),
+        resolution: semantic.resolution(),
         coverage,
     };
     match cli.output_mode() {
@@ -340,6 +370,41 @@ fn verify_range(git: &impl GitRepo, range: &RefRange) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Opens a resolver over each side of the review, when the change
+/// touches Go at all — the one language the semantic tier covers today.
+/// A side that cannot open is not fatal: the review falls back to the
+/// displayed tier and reports why.
+fn open_semantic(
+    git: &impl GitRepo,
+    base: &Rev,
+    head: &Rev,
+    files: &[ChangedFile],
+    review: &[FileChange],
+) -> Semantic<gopls::Gopls> {
+    if !files.iter().any(|file| resolvable(&file.path)) || resolve::edges(review) == 0 {
+        return Semantic::unasked();
+    }
+    let head_resolver = gopls::Gopls::open(git, head);
+    // A review of pure additions has no base-side edge to ask about, so
+    // it does not pay for a second checkout and server.
+    let base_resolver = resolve::needs_base(review).then(|| gopls::Gopls::open(git, base));
+    let shortfall = match (&base_resolver, &head_resolver) {
+        (Some(Err(shortfall)), _) | (_, Err(shortfall)) => Some(shortfall.clone()),
+        _ => None,
+    };
+    Semantic::attempted(
+        base_resolver.and_then(Result::ok),
+        head_resolver.ok(),
+        shortfall,
+    )
+}
+
+/// Whether a resolver understands this path's language. Go is the only
+/// one so far; a Rust edge stays displayed and counts against the tier.
+fn resolvable(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "go")
 }
 
 /// Diffs each changed file into the review the frontends consume. Files

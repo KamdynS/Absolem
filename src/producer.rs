@@ -7,6 +7,7 @@ use std::path::Path;
 
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::item::Position;
 use crate::surface::Surface;
 
 pub(crate) mod go;
@@ -178,6 +179,15 @@ pub(crate) fn shape(source: &str, node: Node<'_>, cut: Option<usize>) -> String 
 /// extract" and "a body can be elided".
 pub(crate) fn spans_lines(node: Node<'_>) -> bool {
     node.start_position().row != node.end_position().row
+}
+
+/// Where a node starts, as the IR records a reference's position.
+pub(crate) fn position(node: Node<'_>) -> Position {
+    let start = node.start_position();
+    Position {
+        line: u32::try_from(start.row + 1).unwrap_or(u32::MAX),
+        column: u32::try_from(start.column + 1).unwrap_or(u32::MAX),
+    }
 }
 
 /// The line a node ends on, as written, trimmed. Used for the line that

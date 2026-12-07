@@ -14,7 +14,9 @@
 
 use std::io::{self, Write};
 
-use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Tier};
+use crate::core::{
+    ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolution, Tier,
+};
 use crate::git::RefRange;
 use crate::layout::Marker;
 
@@ -30,6 +32,9 @@ pub(crate) struct ReviewMeta<'a> {
     pub(crate) absolem: &'a str,
     pub(crate) range: &'a RefRange,
     pub(crate) tier: Tier,
+    /// What resolution achieved; `None` when the review never attempted
+    /// it, which is every frontend but JSON today.
+    pub(crate) resolution: Option<Resolution>,
     pub(crate) coverage: Coverage,
 }
 

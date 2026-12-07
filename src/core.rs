@@ -131,14 +131,30 @@ pub(crate) struct Coverage {
 pub(crate) enum Tier {
     /// Tree-sitter extraction; type references are displayed, not resolved.
     Syntactic,
+    /// Every type reference the review carries resolved to a definition,
+    /// through the language's own tooling. Claimed only when that is
+    /// true of the whole review, both sides included.
+    Semantic,
 }
 
 impl Tier {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Syntactic => "syntactic",
+            Self::Semantic => "semantic",
         }
     }
+}
+
+/// What a review's resolution achieved, for the frontends that report
+/// it: how many `TypeRef` edges the review holds (both sides), how many
+/// of them carry a definition, and — when the tier is syntactic — why.
+/// `resolved < refs` is the honest account of a weaker tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Resolution {
+    pub(crate) refs: usize,
+    pub(crate) resolved: usize,
+    pub(crate) reason: Option<&'static str>,
 }
 
 /// A resolved type reference: the definition chosen, and how contested
@@ -202,7 +218,7 @@ impl TypeIndex {
         for surface in surfaces {
             for item in surface.iter() {
                 for reference in &item.refs {
-                    let name = final_segment(&reference.0);
+                    let name = final_segment(&reference.name);
                     users
                         .entry(name.to_owned())
                         .or_default()
@@ -682,9 +698,15 @@ mod tests {
     fn users_of_inverts_references() {
         let client = item("Client", Kind::Struct, "type Client struct");
         let mut connect = item("Connect", Kind::Function, "func Connect() *Client");
-        connect.refs = vec![crate::item::TypeRef("Client".into())];
+        connect.refs = vec![crate::item::TypeRef::displayed(
+            "Client",
+            crate::item::Position { line: 1, column: 1 },
+        )];
         let mut field = member("Pool", "Pool.client", Kind::Field, "Pool.client sdk.Client");
-        field.refs = vec![crate::item::TypeRef("sdk.Client".into())];
+        field.refs = vec![crate::item::TypeRef::displayed(
+            "sdk.Client",
+            crate::item::Position { line: 1, column: 1 },
+        )];
         let index = TypeIndex::build(&[surface(vec![client, connect, field])]);
 
         let users: Vec<_> = index

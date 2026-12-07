@@ -167,19 +167,30 @@ GitLab, with a full sample comment, live in [`docs/CI.md`](docs/CI.md).
 
 ## Languages
 
-Go and Rust, at the **syntactic tier**: in-process tree-sitter grammars,
-no resolution, deterministic against two refs. Extraction is
+Go and Rust, at the **syntactic tier** for shape: in-process tree-sitter
+grammars, no resolution, deterministic against two refs. Extraction is
 member-level — a struct field, enum variant, or interface method change
 diffs to exactly that member. A changed file that fails to parse is
-reported as unparseable, not as an untouched surface. Semantic tiers
-(gopls, rust-analyzer) are direction, not yet code; see
-[`docs/DESIGN.md`](docs/DESIGN.md).
+reported as unparseable, not as an untouched surface.
+
+`--json` goes one step further for Go: when `gopls` is on your PATH, each
+type reference a changed item mentions is resolved to the definition it
+points to, over a scratch checkout of each ref, and the document reports
+the tier it actually reached — `semantic` only when every edge resolved.
+Without `gopls` the output is what it always was. Resolution for Rust
+(rust-analyzer) and navigation on resolved edges are direction, not yet
+code; see [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Limitations
 
-- **Syntactic only.** Type references are names, not resolved
-  definitions — `Tab` and `gr` match by name, which is why competing
-  definitions are flagged rather than picked.
+- **Syntactic shape.** Type references are names in the TUI — `Tab` and
+  `gr` match by name, which is why competing definitions are flagged
+  rather than picked. `--json` resolves Go references through `gopls`
+  where it is installed; nothing else consumes those edges yet.
+- **Go resolution needs a module.** A Go tree without a `go.mod`, a
+  module whose dependencies were never downloaded, or a repo too large to
+  check out falls back to the displayed tier, and the document says so.
+  Rust stays displayed.
 - **Go and Rust only.** Other changed files are counted as skipped, not
   analyzed.
 - **Shallow clones** have no merge base to diff against. Fetch full

@@ -795,7 +795,7 @@ fn jump(view: &ItemView) -> JumpTarget {
 fn can_expand(view: &ItemView, path: &RowPath, index: &TypeIndex) -> bool {
     view.item.refs.iter().any(|r| {
         index
-            .lookup(&r.0, &view.item.id.path)
+            .lookup(&r.name, &view.item.id.path)
             .is_some_and(|res| !path.contains(&res.def.item.id))
     })
 }
@@ -965,12 +965,15 @@ impl LineBuilder {
     fn expansion(&mut self, view: &ItemView, indent: usize, row_path: &RowPath, ctx: &RenderCtx) {
         let pad = " ".repeat(indent + 4);
         for r in &view.item.refs {
-            let Some(resolved) = ctx.index.lookup(&r.0, &view.item.id.path) else {
+            let Some(resolved) = ctx.index.lookup(&r.name, &view.item.id.path) else {
                 continue;
             };
             if row_path.contains(&resolved.def.item.id) {
-                self.lines
-                    .push(Line::from(format!("{pad}↺ {} (cycle)", r.0)).cyan().dim());
+                self.lines.push(
+                    Line::from(format!("{pad}↺ {} (cycle)", r.name))
+                        .cyan()
+                        .dim(),
+                );
                 continue;
             }
             self.definition_rows(&resolved, indent + 4, row_path, ctx);
@@ -2104,7 +2107,10 @@ mod tests {
         let index = TypeIndex::build(&[client_surface]);
 
         let mut connect = item("Connect", "func Connect() *Client");
-        connect.refs = vec![crate::item::TypeRef("Client".into())];
+        connect.refs = vec![crate::item::TypeRef::displayed(
+            "Client",
+            crate::item::Position { line: 1, column: 1 },
+        )];
         App::new(
             &[changed("a.go", vec![added(connect)])],
             ANALYZED,
@@ -2193,12 +2199,15 @@ mod tests {
         // Node refs Edge; Edge refs Node (a cycle) and Weight (not).
         let mut node = item("Node", "type Node struct");
         node.id.kind = Kind::Struct;
-        node.refs = vec![crate::item::TypeRef("Edge".into())];
+        node.refs = vec![crate::item::TypeRef::displayed(
+            "Edge",
+            crate::item::Position { line: 1, column: 1 },
+        )];
         let mut edge = item("Edge", "type Edge struct");
         edge.id.kind = Kind::Struct;
         edge.refs = vec![
-            crate::item::TypeRef("Node".into()),
-            crate::item::TypeRef("Weight".into()),
+            crate::item::TypeRef::displayed("Node", crate::item::Position { line: 1, column: 1 }),
+            crate::item::TypeRef::displayed("Weight", crate::item::Position { line: 1, column: 1 }),
         ];
         let mut weight = item("Weight", "type Weight float64");
         weight.id.kind = Kind::Type;
@@ -2209,7 +2218,10 @@ mod tests {
         let index = TypeIndex::build(&[s]);
 
         let mut f = item("Walk", "func Walk(n Node)");
-        f.refs = vec![crate::item::TypeRef("Node".into())];
+        f.refs = vec![crate::item::TypeRef::displayed(
+            "Node",
+            crate::item::Position { line: 1, column: 1 },
+        )];
         let mut app = App::new(&[changed("a.go", vec![added(f)])], ANALYZED, RANGE, index);
         app.viewport_height = 30;
 
@@ -2260,7 +2272,10 @@ mod tests {
         let mut client = item("Client", "type Client struct");
         client.id.kind = Kind::Struct;
         let mut connect = item("Connect", "func Connect() *Client");
-        connect.refs = vec![crate::item::TypeRef("Client".into())];
+        connect.refs = vec![crate::item::TypeRef::displayed(
+            "Client",
+            crate::item::Position { line: 1, column: 1 },
+        )];
         let mut s = crate::surface::Surface::new();
         s.push(client.clone());
         s.push(connect);

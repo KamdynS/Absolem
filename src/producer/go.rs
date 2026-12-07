@@ -17,7 +17,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::item::{Item, ItemId, Kind, Line, Placement, TypeRef};
 use crate::producer::{
-    Declaration, Producer, ProducerError, declaration, parse_clean, shape, spans_lines,
+    Declaration, Producer, ProducerError, declaration, parse_clean, position, shape, spans_lines,
 };
 use crate::surface::Surface;
 
@@ -50,47 +50,77 @@ const GO_PREDECLARED: &[&str] = &[
 /// Collects the type names a declaration references — `type_identifier`
 /// and whole `qualified_type` nodes — in source order, deduped, skipping
 /// predeclared identifiers, `exclude`d names (the item's own type), and
-/// everything at or past `cut` (the body).
+/// everything at or past `cut` (the body). Each reference carries where
+/// the source writes it, so a resolver can ask about that position.
 fn collect_refs(
     node: Node<'_>,
     source: &str,
     cut: Option<usize>,
     exclude: &[&str],
 ) -> Vec<TypeRef> {
+    let mut exclude = exclude.to_vec();
+    exclude.extend(type_param_names(node, source));
     let mut out: Vec<TypeRef> = Vec::new();
-    let mut push = |text: &str| {
+    let mut push = |node: Node<'_>, at: Node<'_>| {
+        let text = &source[node.byte_range()];
         if GO_PREDECLARED.contains(&text) || exclude.contains(&text) {
             return;
         }
-        if out.iter().all(|r| r.0 != text) {
-            out.push(TypeRef(text.to_owned()));
+        if out.iter().all(|r| r.name != text) {
+            out.push(TypeRef::displayed(text, position(at)));
         }
     };
-    collect_refs_into(node, source, cut, &mut push);
+    collect_refs_into(node, cut, &mut push);
     out
 }
 
 fn collect_refs_into(
     node: Node<'_>,
-    source: &str,
     cut: Option<usize>,
-    push: &mut impl FnMut(&str),
+    push: &mut impl FnMut(Node<'_>, Node<'_>),
 ) {
     if cut.is_some_and(|c| node.start_byte() >= c) {
         return;
     }
     match node.kind() {
         // A qualified type (`io.Reader`) is kept whole, not descended.
-        "qualified_type" | "type_identifier" => {
-            push(&source[node.byte_range()]);
+        // Its position is the type name's, not the package qualifier's:
+        // `io` resolves to an import, `Reader` to the type.
+        "qualified_type" => {
+            push(node, node.child_by_field_name("name").unwrap_or(node));
+            return;
+        }
+        "type_identifier" => {
+            push(node, node);
             return;
         }
         _ => {}
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_refs_into(child, source, cut, push);
+        collect_refs_into(child, cut, push);
     }
+}
+
+/// The type parameters a declaration introduces (`T`, or `K, V`). They
+/// are parameters of the item, not references to API types a diff cares
+/// about, and a language server will not resolve them to a definition.
+fn type_param_names<'a>(node: Node<'_>, source: &'a str) -> Vec<&'a str> {
+    let Some(params) = node.child_by_field_name("type_parameters") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cursor = params.walk();
+    for declaration in params.named_children(&mut cursor) {
+        if declaration.kind() != "type_parameter_declaration" {
+            continue;
+        }
+        let mut names = declaration.walk();
+        for name in declaration.children_by_field_name("name", &mut names) {
+            out.push(&source[name.byte_range()]);
+        }
+    }
+    out
 }
 
 pub(crate) struct GoProducer {
@@ -263,6 +293,9 @@ fn emit_type_spec(spec: Node<'_>, source: &str, path: &Path, out: &mut Surface) 
         return;
     };
     let is_alias = spec.kind() == "type_alias";
+    let params = type_param_names(spec, source);
+    let mut excludes = vec![name];
+    excludes.extend(params.iter().copied());
     let (kind, refs) = match ty_node.kind() {
         // Headers of composites carry no refs; their members do.
         "struct_type" => (Kind::Struct, Vec::new()),
@@ -273,7 +306,7 @@ fn emit_type_spec(spec: Node<'_>, source: &str, path: &Path, out: &mut Surface) 
             } else {
                 Kind::Type
             };
-            (kind, collect_refs(ty_node, source, None, &[name]))
+            (kind, collect_refs(ty_node, source, None, &excludes))
         }
     };
     let elided = matches!(ty_node.kind(), "struct_type" | "interface_type").then_some(ty_node);
@@ -297,8 +330,8 @@ fn emit_type_spec(spec: Node<'_>, source: &str, path: &Path, out: &mut Surface) 
         return;
     }
     match ty_node.kind() {
-        "struct_type" => emit_struct_fields(ty_node, source, path, name, out),
-        "interface_type" => emit_interface_members(ty_node, source, path, name, out),
+        "struct_type" => emit_struct_fields(ty_node, source, path, name, &params, out),
+        "interface_type" => emit_interface_members(ty_node, source, path, name, &params, out),
         _ => {}
     }
 }
@@ -312,6 +345,7 @@ fn emit_struct_fields(
     source: &str,
     path: &Path,
     parent: &str,
+    params: &[&str],
     out: &mut Surface,
 ) {
     let Some(list) = struct_ty.named_child(0) else {
@@ -333,7 +367,7 @@ fn emit_struct_fields(
             };
             unwrap_pointer(ty, source).to_owned()
         };
-        push_member(field, source, path, parent, &name, Kind::Field, out);
+        push_member(field, source, path, parent, &name, params, Kind::Field, out);
     }
 }
 
@@ -345,6 +379,7 @@ fn emit_interface_members(
     source: &str,
     path: &Path,
     parent: &str,
+    params: &[&str],
     out: &mut Surface,
 ) {
     let mut cursor = iface_ty.walk();
@@ -373,6 +408,7 @@ fn emit_interface_members(
             path,
             parent,
             &name,
+            params,
             Kind::InterfaceMethod,
             out,
         );
@@ -381,16 +417,20 @@ fn emit_interface_members(
 
 /// Pushes one member written inside its composite's braces, with the
 /// line the source writes as its declaration.
+#[allow(clippy::too_many_arguments)]
 fn push_member(
     node: Node<'_>,
     source: &str,
     path: &Path,
     parent: &str,
     name: &str,
+    params: &[&str],
     kind: Kind,
     out: &mut Surface,
 ) {
     let declaration = declaration(source, node, None);
+    let mut exclude = vec![parent];
+    exclude.extend(params.iter().copied());
     out.push(Item {
         id: ItemId {
             path: path.to_path_buf(),
@@ -401,7 +441,7 @@ fn push_member(
         shape: shape(source, node, None),
         line: start_line(node),
         parent: Some(parent.to_owned()),
-        refs: collect_refs(node, source, None, &[parent]),
+        refs: collect_refs(node, source, None, &exclude),
         placement: Placement::Body,
         footer: declaration.footer,
     });
@@ -671,9 +711,41 @@ mod tests {
     fn items_carry_type_refs() {
         let src = "package foo\n\nfunc Connect(addr string, cfg Config) (*Client, error) {\n    return nil, nil\n}\n";
         let items = extract(src);
-        let refs: Vec<&str> = items[0].refs.iter().map(|r| r.0.as_str()).collect();
+        let refs: Vec<&str> = items[0].refs.iter().map(|r| r.name.as_str()).collect();
         // string and error are predeclared; Config and Client are refs.
         assert_eq!(refs, vec!["Config", "Client"]);
+    }
+
+    #[test]
+    fn a_qualified_reference_keeps_its_name_and_points_at_the_type() {
+        let src = "package foo\n\nfunc F(r io.Reader) {}\n";
+        let items = extract(src);
+        assert_eq!(items[0].refs[0].name, "io.Reader");
+        // `io` is the qualifier; `Reader` is the type a resolver asks about.
+        assert_eq!(
+            items[0].refs[0].at,
+            crate::item::Position {
+                line: 3,
+                column: 13
+            }
+        );
+    }
+
+    #[test]
+    fn type_parameters_are_not_references() {
+        let src = concat!(
+            "package foo\n",
+            "type Box[T any] struct {\n    Value T\n}\n",
+            "func Wrap[T any](v T) Box[T] { return Box[T]{Value: v} }\n",
+        );
+        let items = extract(src);
+        let names: Vec<&str> = items.iter().map(|i| i.id.name.as_str()).collect();
+        assert_eq!(names, vec!["Box", "Box.Value", "Wrap"]);
+        // Neither the field nor the function references its own `T`; the
+        // only edge left is the concrete `Box`.
+        assert_eq!(items[1].refs, []);
+        let refs: Vec<&str> = items[2].refs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(refs, vec!["Box"]);
     }
 
     #[test]
@@ -687,10 +759,10 @@ mod tests {
         // items: struct header, field, method
         assert_eq!(items[0].parent, None);
         assert_eq!(items[1].parent.as_deref(), Some("Client"));
-        let field_refs: Vec<&str> = items[1].refs.iter().map(|r| r.0.as_str()).collect();
+        let field_refs: Vec<&str> = items[1].refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(field_refs, vec!["net.Conn"]);
         assert_eq!(items[2].parent.as_deref(), Some("Client"));
-        let method_refs: Vec<&str> = items[2].refs.iter().map(|r| r.0.as_str()).collect();
+        let method_refs: Vec<&str> = items[2].refs.iter().map(|r| r.name.as_str()).collect();
         // The receiver type is the parent, not a reference.
         assert_eq!(method_refs, vec!["Message"]);
     }

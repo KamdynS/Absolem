@@ -254,6 +254,7 @@ mod tests {
             absolem: "9.9.9",
             range: &range,
             tier: Tier::Syntactic,
+            resolution: None,
             coverage,
         };
         let mut buf = Vec::new();
