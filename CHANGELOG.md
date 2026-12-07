@@ -49,6 +49,8 @@ Nothing has been released yet. Everything below is queued for `0.1.0`.
   (`#12`).
 - A change touching no supported file reports that, rather than vouching for
   a surface it never looked at (`#14`).
+- A changed file tree-sitter cannot parse is reported as unparseable, not as
+  an untouched surface (`#26`).
 - The editor runs through `sh`, so `EDITOR="code -w"` works (`#18`).
 - Worktree and rename review at the git edge, caught by the end-to-end suite
   (`#10`).
