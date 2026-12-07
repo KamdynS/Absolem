@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - `--no-tests` leaves test code out of the review: Go `_test.go` files
@@ -25,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line. `gr` inverts the resolved edges before the name index, so a type
   whose name exists in three packages lists only the items that really
   reference it. An edge the server did not resolve keeps the name
-  heuristic, and every such row says `(by name)`.
+  heuristic, and every such row says `(by name)` (`#36`).
 - `gd` in the TUI unfolds the cursor row's type references and lands on
-  the first definition.
+  the first definition (`#36`).
 - Go's reference graph resolves through your own `gopls`. With it on the
   PATH, `--json` asks the language server where each type reference in
   the review actually points, over a scratch checkout of both refs, and
@@ -35,24 +37,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   array. The document's `tier` is now `semantic` when every reference
   edge resolved and `syntactic` otherwise, with a `resolution` block
   saying how many did and why not. Without `gopls`, the document is
-  unchanged.
+  unchanged (`#34`).
 - A `Resolver` capability and its `Gopls` implementation, speaking the
   Language Server Protocol to `gopls serve` over stdio — one session per
   ref, which answers a lookup in milliseconds where the `gopls
-  definition` CLI pays its startup on every one.
+  definition` CLI pays its startup on every one (`#34`).
 - Go type parameters are no longer collected as type references; a
   generic function's `T` is a parameter of the item, not a type it uses.
-  Rust already behaved this way.
+  Rust already behaved this way (`#34`).
 - `?` in the TUI unfolds the full keymap over the review, in the same
-  order and vocabulary as the footer.
+  order and vocabulary as the footer (`#29`).
 - The TUI's title names what it compared and how much moved —
-  `3 files · +2 ~4 -1 · origin/main...HEAD`.
+  `3 files · +2 ~4 -1 · origin/main...HEAD` (`#29`).
 - A removed composite keeps the members it took with it, one level
-  down, so a deleted type shows its fields, variants, and methods.
+  down, so a deleted type shows its fields, variants, and methods
+  (`#30`).
 - Rust items declared inside an inline `mod { … }` block are extracted
   under the module path Rust names them by (`inner::Thing`) and render
   inside the module's braces. The module is an item of its own, so one
-  added or removed shows as such.
+  added or removed shows as such (`#33`).
 
 ### Changed
 
@@ -61,7 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under its `impl` header instead of a `<Type as Trait>::` prefix, and
   an elided body is a dimmed `…` row. The synthesized single-line
   signature is gone from all four frontends; `--json`'s `signature`
-  carries the verbatim declaration text instead (schema unchanged).
+  carries the verbatim declaration text instead (schema unchanged)
+  (`#31`).
 
 ### Fixed
 
@@ -69,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `&raw[0..4]` — parses and reviews instead of reporting as unparseable.
   The grammar looks past `&raw` before deciding it starts a raw-pointer
   expression. Absolem carries tree-sitter-rust 0.24.2 for it, which needs
-  tree-sitter 0.25.
+  tree-sitter 0.25 (`#37`).
 
 ## [0.1.0] - 2026-12-07
 

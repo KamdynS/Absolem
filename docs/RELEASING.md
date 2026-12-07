@@ -17,8 +17,8 @@ On `main`, with `Cargo.toml` carrying the version you mean to ship:
 ## Tag
 
 ```sh
-git tag -a v0.1.0 -m "v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "v0.2.0"
+git push origin v0.2.0
 ```
 
 The tag is `v<version>`, matching `Cargo.toml`, on a commit that is on
