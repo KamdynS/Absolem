@@ -10,6 +10,7 @@ mod render;
 mod surface;
 mod tui;
 
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,7 +30,7 @@ use crate::tui::EditorLauncher;
 /// `$VISUAL` / `$EDITOR`: absolem never guesses an editor the user
 /// didn't choose. Constructed only here, at the composition root.
 struct RealEditor {
-    program: Option<String>,
+    command: Option<String>,
     /// Review paths are repo-root-relative; they are joined here so the
     /// editor opens the right file however deep the invocation was.
     repo_root: PathBuf,
@@ -37,30 +38,49 @@ struct RealEditor {
 
 impl RealEditor {
     fn from_env(repo_root: PathBuf) -> Self {
-        let program = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .ok()
-            .filter(|p| !p.trim().is_empty());
-        Self { program, repo_root }
+        let command = choose_editor(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok());
+        Self { command, repo_root }
     }
+}
+
+/// The first non-blank of `$VISUAL`, then `$EDITOR`.
+fn choose_editor(visual: Option<String>, editor: Option<String>) -> Option<String> {
+    [visual, editor]
+        .into_iter()
+        .flatten()
+        .find(|c| !c.trim().is_empty())
+}
+
+/// The `sh` arguments that run `command` the way git runs an editor:
+/// `sh -c '<command> "$@"'`, so a command with arguments (`code -w`) or
+/// quoting works. The line and path stay positional — never spliced into
+/// the shell string.
+fn editor_sh_args(command: &str, path: &Path, line: Line) -> Vec<OsString> {
+    vec![
+        "-c".into(),
+        format!("{command} \"$@\"").into(),
+        command.into(),
+        format!("+{line}").into(),
+        path.into(),
+    ]
 }
 
 impl EditorLauncher for RealEditor {
     fn open(&self, path: &Path, line: Line) -> std::io::Result<()> {
-        let Some(program) = &self.program else {
+        let Some(command) = &self.command else {
             return Err(std::io::Error::other(
                 "$VISUAL / $EDITOR is not set — set one to jump into your editor",
             ));
         };
-        let status = std::process::Command::new(program)
-            .arg(format!("+{line}"))
-            .arg(self.repo_root.join(path))
-            .status()?;
+        let status = std::process::Command::new("sh")
+            .args(editor_sh_args(command, &self.repo_root.join(path), line))
+            .status()
+            .map_err(|e| std::io::Error::other(format!("could not run `{command}`: {e}")))?;
         if status.success() {
             Ok(())
         } else {
             Err(std::io::Error::other(format!(
-                "{program} exited with {status}"
+                "`{command}` exited with {status}"
             )))
         }
     }
@@ -967,5 +987,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render_all(&git), "b.go\n  + func B()\n");
+    }
+
+    #[test]
+    fn editor_prefers_visual_then_editor_skipping_blanks() {
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(choose_editor(s("nvim"), s("vi")), s("nvim"));
+        assert_eq!(choose_editor(s("  "), s("code -w")), s("code -w"));
+        assert_eq!(choose_editor(None, s("vi")), s("vi"));
+        assert_eq!(choose_editor(None, s("")), None);
+    }
+
+    #[test]
+    fn editor_runs_through_sh_with_location_as_positional_args() {
+        let args = editor_sh_args("code -w", Path::new("/r/a b;$(x).go"), Line(7));
+        let expected: Vec<OsString> = ["-c", "code -w \"$@\"", "code -w", "+7", "/r/a b;$(x).go"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(args, expected);
     }
 }
