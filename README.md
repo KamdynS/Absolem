@@ -141,8 +141,10 @@ GitLab, with a full sample comment, live in [`docs/CI.md`](docs/CI.md).
 Go and Rust, at the **syntactic tier**: in-process tree-sitter grammars,
 no resolution, deterministic against two refs. Extraction is
 member-level — a struct field, enum variant, or interface method change
-diffs to exactly that member. Semantic tiers (gopls, rust-analyzer)
-are direction, not yet code; see [`docs/DESIGN.md`](docs/DESIGN.md).
+diffs to exactly that member. A changed file that fails to parse is
+reported as unparseable, not as an untouched surface. Semantic tiers
+(gopls, rust-analyzer) are direction, not yet code; see
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Limitations
 
@@ -155,9 +157,8 @@ are direction, not yet code; see [`docs/DESIGN.md`](docs/DESIGN.md).
   history (`git fetch --unshallow`, `fetch-depth: 0`), or compare the
   tips directly with `..`.
 - **Not everything is extracted.** Rust items inside inline `mod { … }`
-  blocks, unions and macros (`macro_rules!`) are skipped, as are Go
-  declarations tree-sitter can't parse. A change to them doesn't show
-  up.
+  blocks, unions and macros (`macro_rules!`) are skipped. A change to
+  them doesn't show up.
 - **`Enter` opens your working tree**, at the line the item has at the
   head being reviewed. Reviewing `--pr` or a ref range from a checkout
   that isn't that head, the line can be off.

@@ -14,7 +14,7 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 use crate::item::{Item, ItemId, Kind, Line, TypeRef};
-use crate::producer::{Producer, ProducerError};
+use crate::producer::{Producer, ProducerError, parse_clean};
 use crate::surface::Surface;
 
 /// Go's predeclared identifiers — never worth a `TypeRef`.
@@ -103,10 +103,7 @@ impl GoProducer {
 
 impl Producer for GoProducer {
     fn extract(&mut self, path: &Path, source: &str) -> Result<Surface, ProducerError> {
-        let tree = self
-            .parser
-            .parse(source, None)
-            .ok_or(ProducerError::NoTree)?;
+        let tree = parse_clean(&mut self.parser, source)?;
         let root = tree.root_node();
         let mut surface = Surface::new();
         let mut cursor = root.walk();
@@ -430,6 +427,15 @@ mod tests {
         let mut p = GoProducer::new().unwrap();
         let s = p.extract(&PathBuf::from("f.go"), source).unwrap();
         s.iter().cloned().collect()
+    }
+
+    #[test]
+    fn syntax_errors_are_a_parse_failure_not_an_empty_surface() {
+        let mut p = GoProducer::new().unwrap();
+        assert!(matches!(
+            p.extract(&PathBuf::from("f.go"), "package foo\n\nfunc Broken( {\n"),
+            Err(ProducerError::Parse)
+        ));
     }
 
     #[test]

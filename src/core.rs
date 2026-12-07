@@ -84,12 +84,14 @@ impl ChangeSet {
     }
 }
 
-/// One file's contribution to a review: either it was deleted outright, or
-/// its shape changed in a way worth showing. A deleted file carries its
-/// base surface diffed against nothing, so every item it held is removed. Built by the composition root
-/// and consumed by frontends — the multi-file aggregate that pairs a
-/// `ChangeSet` with the path it came from. Files whose API shape did not
-/// move are dropped before this stage, so every `FileChange` renders.
+/// One file's contribution to a review: it was deleted outright, its
+/// shape changed in a way worth showing, or a producer could not parse it
+/// at one side of the range. A deleted file carries its base surface
+/// diffed against nothing, so every item it held is removed. Built by the
+/// composition root and consumed by frontends — the multi-file aggregate
+/// that pairs a `ChangeSet` with the path it came from. Files whose API
+/// shape did not move are dropped before this stage, so every
+/// `FileChange` renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileChange {
     pub(crate) path: PathBuf,
@@ -100,15 +102,21 @@ pub(crate) struct FileChange {
 pub(crate) enum FileChangeKind {
     Deleted(ChangeSet),
     Changed(ChangeSet),
+    /// A producer could not parse the file, so its API surface is unknown:
+    /// neither "changed" nor "untouched" would be honest.
+    Unparseable,
 }
 
-/// How much of a change the review covers: changed files a producer
-/// analyzed, and changed files skipped because none supports them. Lets
-/// an empty review tell "nothing to analyze" from "surface untouched".
+/// How much of a change the review covers, in three disjoint buckets:
+/// changed files whose two sides parsed and diffed, changed files skipped
+/// because no producer supports them, and changed files a producer could
+/// not parse. Lets an empty review tell "nothing to analyze" from "surface
+/// untouched", and keeps a parse failure out of both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
     pub(crate) analyzed: usize,
     pub(crate) skipped: usize,
+    pub(crate) unparseable: usize,
 }
 
 /// A review's fidelity: how its Surfaces were produced.

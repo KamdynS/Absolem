@@ -6,18 +6,22 @@ scripts. Object key order is not significant.
 
 ## Document
 
-| Field      | Type            | Meaning |
-|------------|-----------------|---------|
-| `version`  | integer         | Schema version, currently `3`. See [Compatibility](#compatibility). |
-| `absolem`  | string          | Version of the absolem binary that produced the document. |
-| `tier`     | string          | Fidelity of the extraction. `"syntactic"`: tree-sitter only, so `refs` are displayed names, not resolved definitions. |
-| `range`    | object          | What was compared; see below. |
-| `analyzed` | integer         | Changed files a producer analyzed (Go and Rust today). |
-| `skipped`  | integer         | Changed files no producer supports. |
-| `files`    | array of File   | Files whose API surface changed, in diff order. |
+| Field         | Type            | Meaning |
+|---------------|-----------------|---------|
+| `version`     | integer         | Schema version, currently `3`. See [Compatibility](#compatibility). |
+| `absolem`     | string          | Version of the absolem binary that produced the document. |
+| `tier`        | string          | Fidelity of the extraction. `"syntactic"`: tree-sitter only, so `refs` are displayed names, not resolved definitions. |
+| `range`       | object          | What was compared; see below. |
+| `analyzed`    | integer         | Changed files whose two sides a producer parsed and diffed (Go and Rust today). |
+| `skipped`     | integer         | Changed files no producer supports. |
+| `unparseable` | array of string | Changed files a producer could not parse, by path. Their surface is unknown, so they are absent from `files`. |
+| `files`       | array of File   | Files whose API surface changed, in diff order. |
 
-`analyzed` and `skipped` tell an empty `files` apart: `analyzed: 0` means
-nothing could be analyzed; `analyzed > 0` means the surface is untouched.
+`analyzed`, `skipped`, and `unparseable` partition the changed files.
+They tell an empty `files` apart: `analyzed: 0` with an empty
+`unparseable` means nothing could be analyzed; `analyzed > 0` means the
+surface is untouched. An unparseable file is neither — its surface is
+unknown.
 
 ### `range`
 
@@ -61,6 +65,7 @@ nothing could be analyzed; `analyzed > 0` means the surface is untouched.
   "range": { "base": "main", "head": "HEAD", "mode": "..." },
   "analyzed": 2,
   "skipped": 1,
+  "unparseable": [],
   "files": [
     {
       "path": "client.go",
@@ -104,7 +109,14 @@ nothing could be analyzed; `analyzed > 0` means the surface is untouched.
 `absolem main..docs --json`, where only a text file changed:
 
 ```json
-{"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"docs","mode":".."},"analyzed":0,"skipped":1,"files":[]}
+{"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"docs","mode":".."},"analyzed":0,"skipped":1,"unparseable":[],"files":[]}
+```
+
+`absolem main --json`, where a deliberately broken `broken.go` was
+added and nothing else changed:
+
+```json
+{"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"HEAD","mode":"..."},"analyzed":0,"skipped":0,"unparseable":["broken.go"],"files":[]}
 ```
 
 ## Compatibility

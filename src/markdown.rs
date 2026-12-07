@@ -16,7 +16,7 @@
 use std::io::{self, Write};
 
 use crate::core::{ChangeSet, FileChange, FileChangeKind, ItemStatus, ItemView};
-use crate::render::{ReviewMeta, empty_note, summarize};
+use crate::render::{ReviewMeta, UNPARSEABLE_NOTE, empty_note, summarize};
 
 /// Lets a CI job find the comment it posted last time.
 const MARKER: &str = "<!-- absolem -->";
@@ -83,12 +83,15 @@ fn render_within(
 }
 
 fn render_file(out: &mut impl Write, file: &FileChange) -> io::Result<()> {
+    let path = file.path.display().to_string();
+    writeln!(out)?;
     let (changeset, suffix) = match &file.kind {
         FileChangeKind::Deleted(changeset) => (changeset, " — deleted"),
         FileChangeKind::Changed(changeset) => (changeset, ""),
+        FileChangeKind::Unparseable => {
+            return writeln!(out, "**{}** — {UNPARSEABLE_NOTE}", code_span(&path));
+        }
     };
-    let path = file.path.display().to_string();
-    writeln!(out)?;
     if changeset.is_empty() {
         return writeln!(out, "**{}**{suffix}", code_span(&path));
     }
@@ -215,6 +218,7 @@ mod tests {
             Coverage {
                 analyzed: review.len().max(1),
                 skipped: 0,
+                unparseable: 0,
             },
         )
     }
@@ -253,6 +257,7 @@ mod tests {
         let coverage = Coverage {
             analyzed: 0,
             skipped: 2,
+            unparseable: 0,
         };
         assert_eq!(
             render_covering(&[], coverage),
@@ -389,6 +394,18 @@ mod tests {
     }
 
     #[test]
+    fn unparseable_file_renders_as_a_note() {
+        let review = vec![FileChange {
+            path: PathBuf::from("broken.go"),
+            kind: FileChangeKind::Unparseable,
+        }];
+        assert_eq!(
+            render(&review),
+            "<!-- absolem -->\n### absolem — shape of the change\n\n`main...feat` · 1 file · +0 ~0 -0 · 1 unparseable\n\n**`broken.go`** — absolem could not parse this file; its API surface is unknown\n"
+        );
+    }
+
+    #[test]
     fn comment_opens_with_the_upsert_marker() {
         let review = vec![changed("a.go", leaves(1))];
         assert!(render(&review).starts_with("<!-- absolem -->\n### absolem"));
@@ -432,6 +449,7 @@ mod tests {
         let coverage = Coverage {
             analyzed: 2,
             skipped: 0,
+            unparseable: 0,
         };
         let full = render_covering(&review, coverage);
         let fits = render_limited(&review, coverage, full.len() + NOTE_RESERVE);

@@ -210,9 +210,15 @@ fn run(cli: &Cli) -> Result<()> {
         .with_context(|| format!("git diff {range} failed"))?;
 
     let mut registry = Registry::with_defaults().context("failed to initialize parsers")?;
-    let (source_files, coverage) = split_supported(&registry, changed);
+    let (source_files, skipped) = split_supported(&registry, changed);
 
-    let review = build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
+    let (review, unparseable) =
+        build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
+    let coverage = Coverage {
+        analyzed: source_files.len() - unparseable,
+        skipped,
+        unparseable,
+    };
 
     let meta = render::ReviewMeta {
         absolem: env!("CARGO_PKG_VERSION"),
@@ -261,17 +267,13 @@ fn run(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// Keeps the changed files a producer supports, counting the rest so an
-/// empty review can say whether anything was analyzed at all.
-fn split_supported(registry: &Registry, changed: Vec<ChangedFile>) -> (Vec<ChangedFile>, Coverage) {
+/// Keeps the changed files a producer supports, counting the rest so
+/// coverage can say how much of the change no producer looked at.
+fn split_supported(registry: &Registry, changed: Vec<ChangedFile>) -> (Vec<ChangedFile>, usize) {
     let (supported, skipped): (Vec<_>, Vec<_>) = changed
         .into_iter()
         .partition(|f| registry.supports(&f.path));
-    let coverage = Coverage {
-        analyzed: supported.len(),
-        skipped: skipped.len(),
-    };
-    (supported, coverage)
+    (supported, skipped.len())
 }
 
 /// Three-dot reviews compare against the merge base, so base content
@@ -346,21 +348,23 @@ fn verify_range(git: &impl GitRepo, range: &RefRange) -> Result<()> {
 
 /// Diffs each changed file into the review the frontends consume. Files
 /// whose API shape did not move are dropped here, so every `FileChange`
-/// that survives is worth rendering.
+/// that survives is worth rendering. Returns the review and how many
+/// files a producer could not parse.
 fn build_review(
     git: &impl GitRepo,
     registry: &mut Registry,
     base_rev: &Rev,
     head_rev: &Rev,
     files: &[ChangedFile],
-) -> Result<Vec<FileChange>> {
+) -> Result<(Vec<FileChange>, usize)> {
     let mut review = Vec::new();
+    let mut unparseable = 0;
     for file in files {
         let Some(producer) = registry.for_path(&file.path) else {
             continue;
         };
-        let base_surface = match &file.status {
-            ChangeStatus::Added => Surface::new(),
+        let base = match &file.status {
+            ChangeStatus::Added => Extracted::Parsed(Surface::new()),
             // A renamed file's base content lives at its old path, but
             // is extracted under the new one so item identities line up
             // and a rename-plus-tweak diffs as the tweak.
@@ -374,12 +378,20 @@ fn build_review(
         // A deleted file diffs against nothing, so every item it held
         // shows as removed — the mirror of an added file.
         let deleted = file.status == ChangeStatus::Deleted;
-        let head_surface = if deleted {
-            Surface::new()
+        let head = if deleted {
+            Extracted::Parsed(Surface::new())
         } else {
             surface_at(git, producer, head_rev, &file.path, &file.path)?
         };
-        let changeset = diff(&base_surface, &head_surface);
+        let (Extracted::Parsed(base), Extracted::Parsed(head)) = (base, head) else {
+            unparseable += 1;
+            review.push(FileChange {
+                path: file.path.clone(),
+                kind: FileChangeKind::Unparseable,
+            });
+            continue;
+        };
+        let changeset = diff(&base, &head);
         let kind = if deleted {
             FileChangeKind::Deleted(changeset)
         } else if changeset.is_empty() {
@@ -392,7 +404,7 @@ fn build_review(
             kind,
         });
     }
-    Ok(review)
+    Ok((review, unparseable))
 }
 
 /// Extracts every supported file at `head` into the index the TUI
@@ -419,6 +431,14 @@ fn build_type_index(git: &impl GitRepo, registry: &mut Registry, head: &Rev) -> 
     TypeIndex::build(&surfaces)
 }
 
+/// What one side of a changed file yielded: a parsed `Surface`, or a
+/// producer that could not parse it. A parse failure is a finding for the
+/// review, not a reason to abort the run.
+enum Extracted {
+    Parsed(Surface),
+    Unparseable,
+}
+
 /// Extracts a Surface for the file at `read_path`@`rev`, keying its
 /// items under `identity_path`. The two differ only across a rename,
 /// where content is read from where it lived but identity follows the
@@ -429,14 +449,16 @@ fn surface_at(
     rev: &Rev,
     read_path: &Path,
     identity_path: &Path,
-) -> Result<Surface> {
+) -> Result<Extracted> {
     let source = git
         .read_at(rev, read_path)
         .with_context(|| format!("failed to read {}@{rev}", read_path.display()))?;
-    producer
-        .extract(identity_path, &source)
-        .map_err(|e: ProducerError| anyhow!(e))
-        .with_context(|| format!("failed to parse {}@{rev}", read_path.display()))
+    match producer.extract(identity_path, &source) {
+        Ok(surface) => Ok(Extracted::Parsed(surface)),
+        Err(ProducerError::Parse) => Ok(Extracted::Unparseable),
+        Err(e) => Err(anyhow!(e))
+            .with_context(|| format!("failed to parse {}@{rev}", read_path.display())),
+    }
 }
 
 /// Turns the optional CLI argument into a concrete `RefRange`. A missing
@@ -601,8 +623,8 @@ mod tests {
 
     fn render_all(git: &FakeGit) -> String {
         let mut registry = Registry::with_defaults().unwrap();
-        let (files, coverage) = split_supported(&registry, git.files.clone());
-        let review = build_review(
+        let (files, skipped) = split_supported(&registry, git.files.clone());
+        let (review, unparseable) = build_review(
             git,
             &mut registry,
             &Rev::Ref("origin/main".into()),
@@ -610,6 +632,11 @@ mod tests {
             &files,
         )
         .unwrap();
+        let coverage = Coverage {
+            analyzed: files.len() - unparseable,
+            skipped,
+            unparseable,
+        };
         let mut buf: Vec<u8> = Vec::new();
         render::render_review(&mut buf, &review, coverage).unwrap();
         String::from_utf8(buf).unwrap()
@@ -918,6 +945,25 @@ mod tests {
     }
 
     #[test]
+    fn added_file_that_does_not_parse_is_reported() {
+        let git = FakeGit {
+            files: vec![ChangedFile {
+                path: PathBuf::from("broken.go"),
+                status: ChangeStatus::Added,
+            }],
+            contents: HashMap::from([(
+                "HEAD:broken.go".into(),
+                "package x\nfunc Broken( {\n".into(),
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_all(&git),
+            "UNPARSEABLE broken.go\n  absolem could not parse this file; its API surface is unknown\n"
+        );
+    }
+
+    #[test]
     fn deleted_file_lists_its_items_as_removed() {
         let git = FakeGit {
             files: vec![ChangedFile {
@@ -965,16 +1011,10 @@ mod tests {
             path: PathBuf::from(path),
             status: ChangeStatus::Modified,
         });
-        let (supported, coverage) = split_supported(&registry, changed.to_vec());
+        let (supported, skipped) = split_supported(&registry, changed.to_vec());
         let paths: Vec<_> = supported.iter().map(|f| f.path.as_path()).collect();
         assert_eq!(paths, [Path::new("f.go"), Path::new("lib.rs")]);
-        assert_eq!(
-            coverage,
-            Coverage {
-                analyzed: 2,
-                skipped: 2
-            }
-        );
+        assert_eq!(skipped, 2);
     }
 
     #[test]
