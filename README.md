@@ -19,10 +19,6 @@ are. The name nods to Alice's caterpillar.
 brew install KamdynS/tap/absolem
 ```
 
-That is the tap, not homebrew-core, which is why the `KamdynS/tap/`
-prefix stays on the command. It installs a prebuilt binary, so no Rust
-toolchain is needed.
-
 Or with a toolchain:
 
 ```sh
