@@ -9,7 +9,7 @@ repository = "https://github.com/KamdynS/Absolem"
 description = "Surface the structural shape of a change before review."
 keywords = ["code-review", "diff", "tree-sitter", "git", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["/CLAUDE.md", "/docs/AGENTS.md", "/.github"]
+exclude = ["/CLAUDE.md", "/docs/AGENTS.md", "/docs/assets", "/.github"]
 
 [dependencies]
 anyhow = "1.0"
