@@ -13,20 +13,12 @@ use std::io::{self, Write};
 
 use serde_json::{Value, json};
 
-use crate::core::{Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Tier};
+use crate::core::{FileChange, FileChangeKind, ItemStatus, ItemView};
 use crate::git::{DiffMode, RefRange, Rev};
+use crate::render::ReviewMeta;
 
 /// Bump when the emitted shape changes incompatibly (see `docs/JSON.md`).
 const SCHEMA_VERSION: u32 = 3;
-
-/// What a review compared and how, decided at the composition root.
-pub(crate) struct ReviewMeta<'a> {
-    /// The absolem release that produced the document.
-    pub(crate) absolem: &'a str,
-    pub(crate) range: &'a RefRange,
-    pub(crate) tier: Tier,
-    pub(crate) coverage: Coverage,
-}
 
 pub(crate) fn render_json(
     out: &mut impl Write,
@@ -106,7 +98,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::core::ChangeSet;
+    use crate::core::{ChangeSet, Coverage, Tier};
     use crate::item::{Item, ItemId, Kind, Line, TypeRef};
 
     fn item(name: &str, kind: Kind, sig: &str, line: u32) -> Item {

@@ -192,7 +192,7 @@ fn run(cli: &Cli) -> Result<()> {
         OutputMode::Json => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            let meta = json::ReviewMeta {
+            let meta = render::ReviewMeta {
                 absolem: env!("CARGO_PKG_VERSION"),
                 range: &range,
                 tier: Tier::Syntactic,
