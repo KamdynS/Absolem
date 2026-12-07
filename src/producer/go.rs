@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn empty_file_yields_empty_surface() {
         let items = extract("package foo\n");
-        assert!(items.is_empty());
+        assert_eq!(items, []);
     }
 
     #[test]

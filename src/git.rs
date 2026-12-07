@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn empty_input_yields_empty_list() {
-        assert!(parse_name_status("").unwrap().is_empty());
+        assert_eq!(parse_name_status("").unwrap(), []);
     }
 
     #[test]
