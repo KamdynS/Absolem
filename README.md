@@ -185,9 +185,8 @@ reported as unparseable, not as an untouched surface. Semantic tiers
 - **Shallow clones** have no merge base to diff against. Fetch full
   history (`git fetch --unshallow`, `fetch-depth: 0`), or compare the
   tips directly with `..`.
-- **Not everything is extracted.** Rust items inside inline `mod { … }`
-  blocks, unions and macros (`macro_rules!`) are skipped. A change to
-  them doesn't show up.
+- **Not everything is extracted.** Rust unions are skipped. A change to
+  one doesn't show up.
 - **`Enter` opens your working tree**, at the line the item has at the
   head being reviewed. Reviewing `--pr` or a ref range from a checkout
   that isn't that head, the line can be off.

@@ -44,12 +44,12 @@ unknown.
 | Field       | Type           | Meaning |
 |-------------|----------------|---------|
 | `status`    | string         | `"added"`, `"removed"`, `"modified"`, or `"unchanged"` (context: a composite whose members changed carries all of them). |
-| `kind`      | string         | `function`, `method`, `struct`, `interface`, `type`, `type_alias`, `const`, `var`, `enum`, `trait`, `static`, `field`, `interface_method`, `variant`, `trait_method`, `assoc_type`. |
-| `name`      | string         | Name; members are qualified, e.g. `"Client.retries"`. |
+| `kind`      | string         | `function`, `method`, `struct`, `interface`, `type`, `type_alias`, `const`, `var`, `enum`, `trait`, `static`, `field`, `interface_method`, `variant`, `trait_method`, `assoc_type`, `module`. |
+| `name`      | string         | Name; members are qualified, e.g. `"Client.retries"` or `"inner::Thing"`. |
 | `signature` | string         | The declaration as written at that ref, verbatim: whole source lines, the first line's indentation removed, and any body or initializer on later lines elided. May span lines. |
 | `line`      | integer        | 1-based line: head side, or base side for a removed item. |
 | `refs`      | array of string | Type names the declaration mentions. |
-| `members`   | array of Item  | Fields, variants, and interface/trait methods; a `removed` composite carries its members as `removed`, one level down. |
+| `members`   | array of Item  | Fields, variants, interface/trait methods, and the items declared inside a `module`; nesting follows the source, and a `removed` composite carries its members as `removed`. |
 | `before`    | object         | Only on `modified`: the base side's `signature` and `line`. |
 
 `signature` is the file's own text, not a rendered or normalized form:
