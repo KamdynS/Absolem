@@ -10,10 +10,12 @@
 //! nesting cannot push a line past the pane.
 //!
 //! A composite is a block: its declaration opens it, its members sit
-//! inside, and the source's closing line ends it. A member the source
-//! writes elsewhere — a Rust `impl`, a Go method — is rendered under the
-//! header or at the indentation its source actually gives it, never
-//! inside braces it is not written in.
+//! inside, and the source's closing line ends it. Blocks nest as far as
+//! the source does — the items in a `mod` are blocks of their own, with
+//! their fields or variants inside them. A member the source writes
+//! elsewhere — a Rust `impl`, a Go method — is rendered under the header
+//! or at the indentation its source actually gives it, never inside
+//! braces it is not written in.
 
 use crate::core::{ChangeSet, ItemStatus, ItemView};
 use crate::item::Placement;
@@ -146,12 +148,13 @@ fn paragraph(out: &mut Vec<Line<'_>>, blank: bool) {
     }
 }
 
-/// One block: its declaration, its own members inside its braces, then
+/// One block: its declaration, its own members inside its braces —
+/// recursively, so a module's items carry their fields or variants — then
 /// whatever members the source writes elsewhere.
 fn push_block<'a>(out: &mut Vec<Line<'a>>, view: &'a ItemView, indent: usize) {
     push_declaration(out, view, indent);
     for member in members_in(&view.members, &Placement::Body) {
-        push_member(out, member, indent + MEMBER);
+        push_block(out, member, indent + MEMBER);
     }
     if let Some(footer) = &view.item.footer {
         if view.members.is_empty() {
@@ -164,7 +167,7 @@ fn push_block<'a>(out: &mut Vec<Line<'a>>, view: &'a ItemView, indent: usize) {
         match &group[0].item.placement {
             Placement::TopLevel => {
                 for member in &group {
-                    push_member(out, member, indent);
+                    push_block(out, member, indent);
                 }
             }
             Placement::Block(scope) => {
@@ -172,16 +175,6 @@ fn push_block<'a>(out: &mut Vec<Line<'a>>, view: &'a ItemView, indent: usize) {
             }
             Placement::Body => {}
         }
-    }
-}
-
-/// One member: its declaration and, when its contents were elided, the
-/// marker and the line that closes it.
-fn push_member<'a>(out: &mut Vec<Line<'a>>, view: &'a ItemView, indent: usize) {
-    push_declaration(out, view, indent);
-    if let Some(footer) = &view.item.footer {
-        push_elision(out, indent + MEMBER);
-        push_structural(out, view, indent, footer);
     }
 }
 
@@ -196,7 +189,7 @@ fn push_scope<'a>(
     let marker = group_marker(members.iter().copied());
     push_text(out, marker, indent, header, None, false);
     for member in members {
-        push_member(out, member, indent + MEMBER);
+        push_block(out, member, indent + MEMBER);
     }
     out.extend(std::iter::once(Line {
         marker,
@@ -375,6 +368,37 @@ mod tests {
             vec![
                 (Marker::Unchanged, 2, "pub struct Item {".into()),
                 (Marker::Added, 6, "pub price: Money,".into()),
+                (Marker::Unchanged, 2, "}".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_renders_its_items_inside_its_braces() {
+        let mut module = leaf(
+            ItemStatus::Unchanged,
+            item("inner", Kind::Module, "mod inner {"),
+        );
+        module.item.footer = Some("}".into());
+
+        let mut header = item("inner::S", Kind::Struct, "pub struct S {");
+        header.footer = Some("}".into());
+        header.placement = Placement::Body;
+        header.parent = Some("inner".into());
+        let mut field = item("inner::S::x", Kind::Field, "x: u8,");
+        field.placement = Placement::Body;
+        field.parent = Some("inner::S".into());
+        let mut s = leaf(ItemStatus::Added, header);
+        s.members = vec![leaf(ItemStatus::Unchanged, field)];
+        module.members = vec![s];
+
+        assert_eq!(
+            rendered(vec![module]),
+            vec![
+                (Marker::Unchanged, 2, "mod inner {".into()),
+                (Marker::Added, 6, "pub struct S {".into()),
+                (Marker::Unchanged, 10, "x: u8,".into()),
+                (Marker::Added, 6, "}".into()),
                 (Marker::Unchanged, 2, "}".into()),
             ]
         );
