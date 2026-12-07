@@ -1,8 +1,10 @@
 //! Pure diff between two Surfaces, grouped the way a reviewer reads.
 //!
-//! Matching is by `ItemId`: same id → compare signatures (modified if
-//! they differ); id in head but not base → added; id in base but not
-//! head → removed. Items are then grouped into *blocks*: a top-level
+//! Matching is by `ItemId`: same id and same `shape` → unchanged, same
+//! id with a different shape → modified, id in head but not base →
+//! added, id in base but not head → removed. Comparing shape rather than
+//! `signature` keeps a body edit from reading as a structural change,
+//! even where the body shares the declaration's line. Items are then grouped into *blocks*: a top-level
 //! item plus all of its members. A block whose composite changed
 //! anywhere carries **all** of its members — unchanged ones as context —
 //! so a frontend can show the entire enum/struct/interface with the
@@ -27,7 +29,9 @@ pub(crate) enum ItemStatus {
     Added,
     Removed,
     Modified {
-        before: Item,
+        /// The base side, boxed: an `Item` is three strings and a
+        /// vector, and only a modified row carries a second one.
+        before: Box<Item>,
     },
     /// Identical on both sides — carried so composites render whole.
     Unchanged,
@@ -246,8 +250,8 @@ pub(crate) fn diff(base: &Surface, head: &Surface) -> ChangeSet {
 
     let status_of = |item: &Item| match base_by_id.get(&item.id) {
         None => ItemStatus::Added,
-        Some(prev) if prev.signature != item.signature => ItemStatus::Modified {
-            before: (*prev).clone(),
+        Some(prev) if prev.shape != item.shape => ItemStatus::Modified {
+            before: Box::new((*prev).clone()),
         },
         Some(_) => ItemStatus::Unchanged,
     };
@@ -314,7 +318,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::item::{ItemId, Kind, Line};
+    use crate::item::{ItemId, Kind, Line, Placement};
 
     fn item(name: &str, kind: Kind, sig: &str) -> Item {
         Item {
@@ -324,9 +328,12 @@ mod tests {
                 name: name.into(),
             },
             signature: sig.into(),
+            shape: sig.into(),
             line: Line(1),
             parent: None,
             refs: Vec::new(),
+            placement: Placement::TopLevel,
+            footer: None,
         }
     }
 
@@ -454,6 +461,7 @@ mod tests {
         ]);
         let mut head_items: Vec<Item> = s.iter().cloned().collect();
         head_items[2].signature = "fn F(x: u8)".into();
+        head_items[2].shape = "fn F(x: u8)".into();
         let cs = diff(&s, &surface(head_items));
         // Only the function block survives; the untouched enum is gone.
         assert_eq!(statuses(&cs), vec![("F", "modified")]);

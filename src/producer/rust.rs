@@ -1,31 +1,36 @@
 //! Tree-sitter-based extraction of top-level Rust items.
 //!
-//! Walks the root's direct children, mirroring the Go producer. Bodies and
-//! fields are stripped to the declaration: function/method bodies at the
-//! `body` block, struct/enum/trait bodies at their `{ … }`, and const/static
-//! initialisers at the `= value`. Visibility and generics are kept as
-//! written, so a `fn` gaining `pub` or a type parameter reads as a
-//! modification.
+//! Walks the root's direct children, mirroring the Go producer. Each
+//! item's `signature` is the declaration as the file writes it: whole
+//! source lines, sliced by byte range, never regenerated. A body or
+//! initialiser written on later lines is elided and the line that closes
+//! it carried in `footer`; one written on the declaration's own line is
+//! displayed with it.
 //!
 //! Composite items are descended one level, mirroring the Go producer:
 //! struct fields, enum variants, trait members, and impl members each
 //! become their own `Item` named `Parent::member` (`<Type as
 //! Trait>::method` for trait impls), so a member change diffs to exactly
-//! that member. Member signatures splice the qualified name into the
-//! declaration text (`pub fn Client::close(&mut self)`), keeping every
-//! rendered line self-contained — frontends print signatures flat.
+//! that member. `placement` records where the source writes a member —
+//! inside its parent's braces, or inside the `impl` block it belongs to
+//! — so a frontend can print the line the file prints. A body written on
+//! a single line has no member lines of its own, so it stays whole in
+//! its composite's declaration.
 //!
 //! Deliberately not extracted: items nested in inline `mod` blocks,
 //! unions, macros, and fields of individual enum variants (the variant's
-//! whole text is its signature). Each is a later refinement, not a
-//! silent gap.
+//! declaration, braces included, is its signature). Each is a later
+//! refinement, not a silent gap.
 
 use std::path::Path;
 
 use tree_sitter::{Node, Parser};
 
-use crate::item::{Item, ItemId, Kind, Line, TypeRef};
-use crate::producer::{Producer, ProducerError, parse_clean};
+use crate::item::{Block, Item, ItemId, Kind, Line, Placement, TypeRef};
+use crate::producer::{
+    Declaration, Producer, ProducerError, closing_line, declaration, parse_clean, shape,
+    spans_lines,
+};
 use crate::surface::Surface;
 
 /// Collects the type names a declaration references — `type_identifier`
@@ -150,15 +155,20 @@ fn own_excludes<'a>(node: Node<'_>, source: &'a str) -> Vec<&'a str> {
     excludes
 }
 
-/// One `Item` per struct field. Named fields key as `Struct::field`;
-/// tuple fields key positionally as `Struct::0`, `Struct::1`, …
+/// One `Item` per struct field on a line of its own. Named fields key as
+/// `Struct::field`; tuple fields key positionally as `Struct::0`,
+/// `Struct::1`, …. A body written on one line has no member lines of its
+/// own, so it stays whole in the struct's declaration.
 fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
     let Some(parent) = name_field(node, source) else {
         return;
     };
-    let Some(body) = node.child_by_field_name("body") else {
+    let Some(body) = elidable(node) else {
         return;
     };
+    if !spans_lines(body) {
+        return;
+    }
     let excludes = own_excludes(node, source);
     match body.kind() {
         "field_declaration_list" => {
@@ -177,6 +187,7 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
                     Kind::Field,
                     format!("{parent}::{name}"),
                     parent,
+                    Placement::Body,
                     None,
                     &excludes,
                     out,
@@ -186,32 +197,29 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
         "ordered_field_declaration_list" => {
             let mut cursor = body.walk();
             let mut index = 0usize;
+            let mut taken_row = None;
             for child in body.named_children(&mut cursor) {
                 // The list's `type` children are the fields; a
                 // `visibility_modifier` sits before its type as a sibling.
                 if child.kind() == "visibility_modifier" || child.kind() == "attribute_item" {
                     continue;
                 }
-                let ty = normalize_whitespace(&source[child.byte_range()]);
-                let signature = child
-                    .prev_named_sibling()
-                    .filter(|p| p.kind() == "visibility_modifier")
-                    .map(|p| &source[p.byte_range()])
-                    .map_or_else(
-                        || format!("{parent}::{index}: {ty}"),
-                        |vis| format!("{vis} {parent}::{index}: {ty}"),
+                let row = child.start_position().row;
+                if taken_row != Some(row) {
+                    push_member(
+                        child,
+                        source,
+                        path,
+                        Kind::Field,
+                        format!("{parent}::{index}"),
+                        parent,
+                        Placement::Body,
+                        None,
+                        &excludes,
+                        out,
                     );
-                out.push(Item {
-                    id: ItemId {
-                        path: path.to_path_buf(),
-                        kind: Kind::Field,
-                        name: format!("{parent}::{index}"),
-                    },
-                    signature,
-                    line: start_line(child),
-                    parent: Some(parent.to_owned()),
-                    refs: collect_refs(child, source, None, &excludes),
-                });
+                    taken_row = Some(row);
+                }
                 index += 1;
             }
         }
@@ -219,15 +227,18 @@ fn extract_struct_fields(node: Node<'_>, source: &str, path: &Path, out: &mut Su
     }
 }
 
-/// One `Item` per enum variant, `Enum::Variant`, with the variant's whole
-/// text (including any payload) as the signature.
+/// One `Item` per enum variant on a line of its own, `Enum::Variant`,
+/// with the variant's declaration as written — payload included.
 fn extract_variants(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
     let Some(parent) = name_field(node, source) else {
         return;
     };
-    let Some(body) = node.child_by_field_name("body") else {
+    let Some(body) = elidable(node) else {
         return;
     };
+    if !spans_lines(body) {
+        return;
+    }
     let excludes = own_excludes(node, source);
     let mut cursor = body.walk();
     for variant in body.named_children(&mut cursor) {
@@ -244,6 +255,7 @@ fn extract_variants(node: Node<'_>, source: &str, path: &Path, out: &mut Surface
             Kind::Variant,
             format!("{parent}::{name}"),
             parent,
+            Placement::Body,
             None,
             &excludes,
             out,
@@ -258,9 +270,12 @@ fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Su
     let Some(parent) = name_field(node, source) else {
         return;
     };
-    let Some(body) = node.child_by_field_name("body") else {
+    let Some(body) = elidable(node) else {
         return;
     };
+    if !spans_lines(body) {
+        return;
+    }
     let parent_excludes = own_excludes(node, source);
     let mut cursor = body.walk();
     for member in body.named_children(&mut cursor) {
@@ -275,6 +290,11 @@ fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Su
         };
         let mut excludes = parent_excludes.clone();
         excludes.extend(type_param_names(member, source));
+        let shape_cut = match kind {
+            Kind::Const => value_cut(member),
+            Kind::AssocType => None,
+            _ => body_cut(member),
+        };
         push_member(
             member,
             source,
@@ -282,37 +302,42 @@ fn extract_trait_members(node: Node<'_>, source: &str, path: &Path, out: &mut Su
             kind,
             format!("{parent}::{name}"),
             parent,
-            member_cut(member),
+            Placement::Body,
+            shape_cut,
             &excludes,
             out,
         );
     }
 }
 
-/// Pushes one item whose identifier is in the `name` field. `cut` is the
-/// byte where the body/initialiser begins; everything from there on is
-/// dropped from the signature.
+/// Pushes one top-level item whose identifier is in the `name` field.
 fn push_named(
     node: Node<'_>,
     source: &str,
     path: &Path,
     kind: Kind,
-    cut: Option<usize>,
+    shape_cut: Option<usize>,
     out: &mut Surface,
 ) {
     let Some(name) = name_field(node, source) else {
         return;
     };
+    let elided = elidable(node);
+    let declaration = declaration(source, node, elided);
+    let cut = cut(&declaration, elided);
     out.push(Item {
         id: ItemId {
             path: path.to_path_buf(),
             kind,
             name: name.into(),
         },
-        signature: signature(node, source, cut),
+        signature: declaration.text,
+        shape: shape(source, node, shape_cut),
         line: start_line(node),
         parent: None,
         refs: collect_refs(node, source, cut, &own_excludes(node, source)),
+        placement: Placement::TopLevel,
+        footer: declaration.footer,
     });
 }
 
@@ -333,6 +358,13 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
 
     let Some(body) = node.child_by_field_name("body") else {
         return;
+    };
+    if !spans_lines(body) {
+        return;
+    }
+    let block = Block {
+        header: declaration(source, node, Some(body)).text,
+        footer: closing_line(source, body),
     };
     let mut impl_excludes = type_param_names(node, source);
     impl_excludes.push(type_name);
@@ -356,6 +388,11 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
         );
         let mut excludes = impl_excludes.clone();
         excludes.extend(type_param_names(child, source));
+        let shape_cut = match kind {
+            Kind::Const => value_cut(child),
+            Kind::AssocType => None,
+            _ => body_cut(child),
+        };
         push_member(
             child,
             source,
@@ -363,7 +400,8 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
             kind,
             qualified,
             type_name,
-            member_cut(child),
+            Placement::Block(block.clone()),
+            shape_cut,
             &excludes,
             out,
         );
@@ -371,11 +409,10 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
 }
 
 /// Pushes one member of a composite item: its id is `qualified`, its
-/// signature is the member's declaration text with `qualified` spliced
-/// over the bare name (so the rendered line is self-contained), and its
-/// parent is the bare name of the composite it belongs to. `exclude`
-/// names never become refs: the parent, its generic parameters, and the
-/// member's own.
+/// signature is the declaration as written, and its parent is the bare
+/// name of the composite it belongs to. `placement` says where the source
+/// writes it. `exclude` names never become refs: the parent, its generic
+/// parameters, and the member's own.
 #[allow(clippy::too_many_arguments)]
 fn push_member(
     node: Node<'_>,
@@ -384,32 +421,69 @@ fn push_member(
     kind: Kind,
     qualified: String,
     parent: &str,
-    cut: Option<usize>,
+    placement: Placement,
+    shape_cut: Option<usize>,
     exclude: &[&str],
     out: &mut Surface,
 ) {
-    let Some(name_node) = node.child_by_field_name("name") else {
-        return;
-    };
-    let signature = spliced_signature(node, source, cut, name_node, &qualified);
+    let elided = elidable(node);
+    let declaration = declaration(source, node, elided);
+    let cut = cut(&declaration, elided);
     out.push(Item {
         id: ItemId {
             path: path.to_path_buf(),
             kind,
             name: qualified,
         },
-        signature,
+        signature: declaration.text,
+        shape: shape(source, node, shape_cut),
         line: start_line(node),
         parent: Some(parent.to_owned()),
         refs: collect_refs(node, source, cut, exclude),
+        placement,
+        footer: declaration.footer,
     });
 }
 
-/// Where a member's uninteresting tail starts: a method's body block or a
-/// const's initialiser. `None` for members whose whole text is shape
-/// (fields, variants, associated types).
-fn member_cut(node: Node<'_>) -> Option<usize> {
-    body_cut(node).or_else(|| value_cut(node))
+/// Where a function's body starts.
+fn body_cut(node: Node<'_>) -> Option<usize> {
+    node.child_by_field_name("body")
+        .map(|body| body.start_byte())
+}
+
+/// Where a const or static's initializer starts.
+fn value_cut(node: Node<'_>) -> Option<usize> {
+    node.child_by_field_name("value")
+        .map(|value| value.start_byte())
+}
+
+/// The part of a declaration a review elides: a body block, a struct's
+/// field list (an enum variant's variants-in-braces included), or a
+/// const/static's initialiser.
+fn elidable(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("body")
+        .or_else(|| node.child_by_field_name("value"))
+        .or_else(|| {
+            let mut cursor = node.walk();
+            node.children(&mut cursor).find(|child| {
+                matches!(
+                    child.kind(),
+                    "field_declaration_list" | "ordered_field_declaration_list"
+                )
+            })
+        })
+}
+
+/// The byte where a reference walk stops: a declaration's elided
+/// contents start there, so nothing inside them counts as a reference.
+/// A declaration displayed whole — including a one-line body — is walked
+/// to its end, since its types are on screen.
+fn cut(declaration: &Declaration, node: Option<Node<'_>>) -> Option<usize> {
+    declaration
+        .footer
+        .is_some()
+        .then(|| node.map(|node| node.start_byte()))
+        .flatten()
 }
 
 /// The 1-based line a node's declaration starts on.
@@ -420,46 +494,6 @@ fn start_line(node: Node<'_>) -> Line {
 fn name_field<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     node.child_by_field_name("name")
         .map(|n| &source[n.byte_range()])
-}
-
-fn body_cut(node: Node<'_>) -> Option<usize> {
-    node.child_by_field_name("body").map(|b| b.start_byte())
-}
-
-fn value_cut(node: Node<'_>) -> Option<usize> {
-    node.child_by_field_name("value").map(|v| v.start_byte())
-}
-
-/// The declaration text from the item's start up to `cut` (or the node end),
-/// with internal whitespace collapsed to single spaces and any trailing
-/// delimiter (`;`, `=`, `{`) and whitespace trimmed.
-fn signature(node: Node<'_>, source: &str, cut: Option<usize>) -> String {
-    let end = cut.unwrap_or_else(|| node.end_byte());
-    normalize_whitespace(&source[node.start_byte()..end])
-}
-
-/// `signature`, but with `qualified` spliced over the node's bare name so
-/// a member's rendered line names its parent.
-fn spliced_signature(
-    node: Node<'_>,
-    source: &str,
-    cut: Option<usize>,
-    name_node: Node<'_>,
-    qualified: &str,
-) -> String {
-    let end = cut.unwrap_or_else(|| node.end_byte());
-    let before = &source[node.start_byte()..name_node.start_byte()];
-    let after = &source[name_node.end_byte()..end];
-    normalize_whitespace(&format!("{before}{qualified}{after}"))
-}
-
-/// Collapses internal whitespace to single spaces and trims any trailing
-/// delimiter (`;`, `=`, `{`) and whitespace.
-fn normalize_whitespace(raw: &str) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed
-        .trim_end_matches(|c: char| c == ';' || c == '=' || c == '{' || c.is_whitespace())
-        .to_owned()
 }
 
 /// First `type_identifier` in a pre-order walk of a type node. Reduces
@@ -508,78 +542,105 @@ mod tests {
     }
 
     #[test]
-    fn function_strips_body_keeps_pub_and_generics() {
+    fn function_carries_its_declaration_line_and_elides_the_body() {
         let item = only("pub fn connect(addr: &str) -> Client<String> {\n    todo!()\n}\n");
         assert_eq!(item.id.kind, Kind::Function);
         assert_eq!(item.id.name, "connect");
         assert_eq!(
             item.signature,
-            "pub fn connect(addr: &str) -> Client<String>"
+            "pub fn connect(addr: &str) -> Client<String> {"
         );
+        assert_eq!(item.footer.as_deref(), Some("}"));
+        assert_eq!(item.placement, Placement::TopLevel);
     }
 
     #[test]
-    fn private_function_has_no_pub() {
+    fn a_one_line_body_is_displayed_rather_than_elided() {
         let item = only("fn helper() {}\n");
-        assert_eq!(item.signature, "fn helper()");
+        assert_eq!(item.signature, "fn helper() {}");
+        assert_eq!(item.footer, None);
     }
 
     #[test]
-    fn multiline_signature_is_collapsed() {
+    fn a_wrapped_declaration_is_kept_line_for_line() {
         let item = only("pub fn f(\n    a: i32,\n    b: i32,\n) -> i32 {\n    a\n}\n");
-        assert_eq!(item.signature, "pub fn f( a: i32, b: i32, ) -> i32");
+        assert_eq!(
+            item.signature,
+            "pub fn f(\n    a: i32,\n    b: i32,\n) -> i32 {"
+        );
+        assert_eq!(item.footer.as_deref(), Some("}"));
     }
 
     #[test]
-    fn braced_struct_emits_header_then_fields() {
+    fn braced_struct_emits_header_then_the_field_lines() {
         let items = extract("pub struct Client<T> {\n    timeout: u64,\n    pub retries: u8,\n}\n");
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].id.kind, Kind::Struct);
         assert_eq!(items[0].id.name, "Client");
-        assert_eq!(items[0].signature, "pub struct Client<T>");
+        assert_eq!(items[0].signature, "pub struct Client<T> {");
+        assert_eq!(items[0].footer.as_deref(), Some("}"));
         assert_eq!(items[1].id.kind, Kind::Field);
         assert_eq!(items[1].id.name, "Client::timeout");
-        assert_eq!(items[1].signature, "Client::timeout: u64");
+        assert_eq!(items[1].signature, "timeout: u64,");
+        assert_eq!(items[1].placement, Placement::Body);
+        assert_eq!(items[1].parent.as_deref(), Some("Client"));
         assert_eq!(items[2].id.name, "Client::retries");
-        assert_eq!(items[2].signature, "pub Client::retries: u8");
+        assert_eq!(items[2].signature, "pub retries: u8,");
         assert_eq!(items[2].line.0, 3);
     }
 
     #[test]
-    fn tuple_struct_fields_key_positionally() {
-        let items = extract("pub struct Pair(pub u32, String);\n");
+    fn a_one_line_tuple_struct_stays_whole() {
+        let item = only("pub struct Pair(pub u32, String);\n");
+        assert_eq!(item.id.kind, Kind::Struct);
+        assert_eq!(item.signature, "pub struct Pair(pub u32, String);");
+        assert_eq!(item.footer, None);
+    }
+
+    #[test]
+    fn a_wrapped_tuple_struct_keeps_its_field_lines() {
+        let items = extract("pub struct Pair(\n    pub u32,\n    String,\n);\n");
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0].signature, "pub struct Pair");
-        assert_eq!(items[1].id.kind, Kind::Field);
+        assert_eq!(items[0].signature, "pub struct Pair(");
+        assert_eq!(items[0].footer.as_deref(), Some(");"));
         assert_eq!(items[1].id.name, "Pair::0");
-        assert_eq!(items[1].signature, "pub Pair::0: u32");
+        assert_eq!(items[1].signature, "pub u32,");
         assert_eq!(items[2].id.name, "Pair::1");
-        assert_eq!(items[2].signature, "Pair::1: String");
+        assert_eq!(items[2].signature, "String,");
     }
 
     #[test]
-    fn unit_struct_strips_semicolon() {
+    fn unit_struct_keeps_its_semicolon() {
         let item = only("struct Unit;\n");
-        assert_eq!(item.signature, "struct Unit");
+        assert_eq!(item.signature, "struct Unit;");
     }
 
     #[test]
-    fn enum_emits_header_then_variants() {
+    fn enum_emits_header_then_the_variant_lines() {
         let items = extract(
             "pub enum State {\n    Idle,\n    Running(u32),\n    Failed { code: i32 },\n}\n",
         );
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].id.kind, Kind::Enum);
-        assert_eq!(items[0].signature, "pub enum State");
+        assert_eq!(items[0].signature, "pub enum State {");
+        assert_eq!(items[0].footer.as_deref(), Some("}"));
         assert_eq!(items[1].id.kind, Kind::Variant);
         assert_eq!(items[1].id.name, "State::Idle");
-        assert_eq!(items[1].signature, "State::Idle");
-        assert_eq!(items[2].signature, "State::Running(u32)");
-        assert_eq!(items[3].signature, "State::Failed { code: i32 }");
+        assert_eq!(items[1].signature, "Idle,");
+        assert_eq!(items[2].signature, "Running(u32),");
+        assert_eq!(items[3].signature, "Failed { code: i32 },");
     }
 
     #[test]
-    fn trait_emits_header_then_members() {
+    fn a_wrapped_variant_elides_its_fields() {
+        let items = extract("pub enum E {\n    V {\n        a: u8,\n    },\n}\n");
+        assert_eq!(items[1].id.name, "E::V");
+        assert_eq!(items[1].signature, "V {");
+        assert_eq!(items[1].footer.as_deref(), Some("},"));
+    }
+
+    #[test]
+    fn trait_emits_header_then_the_member_lines() {
         let items = extract(concat!(
             "pub trait Reader {\n",
             "    const CHUNK: usize = 8;\n",
@@ -590,41 +651,43 @@ mod tests {
         ));
         assert_eq!(items.len(), 5);
         assert_eq!(items[0].id.kind, Kind::Trait);
-        assert_eq!(items[0].signature, "pub trait Reader");
+        assert_eq!(items[0].signature, "pub trait Reader {");
         assert_eq!(items[1].id.kind, Kind::Const);
         assert_eq!(items[1].id.name, "Reader::CHUNK");
-        assert_eq!(items[1].signature, "const Reader::CHUNK: usize");
+        assert_eq!(items[1].signature, "const CHUNK: usize = 8;");
         assert_eq!(items[2].id.kind, Kind::AssocType);
-        assert_eq!(items[2].signature, "type Reader::Item");
+        assert_eq!(items[2].signature, "type Item;");
         assert_eq!(items[3].id.kind, Kind::TraitMethod);
         assert_eq!(items[3].id.name, "Reader::read");
-        assert_eq!(items[3].signature, "fn Reader::read(&self) -> usize");
-        // A default method is still a trait method; only its body is cut.
+        assert_eq!(items[3].signature, "fn read(&self) -> usize;");
+        assert_eq!(items[3].footer, None);
+        // A default method is still a trait method; its one-line body
+        // stays part of the line.
         assert_eq!(items[4].id.kind, Kind::TraitMethod);
-        assert_eq!(items[4].signature, "fn Reader::ready(&self) -> bool");
+        assert_eq!(items[4].signature, "fn ready(&self) -> bool { true }");
     }
 
     #[test]
-    fn type_alias_keeps_rhs() {
+    fn type_alias_keeps_its_line() {
         let item = only("pub type Name = String;\n");
         assert_eq!(item.id.kind, Kind::TypeAlias);
-        assert_eq!(item.signature, "pub type Name = String");
+        assert_eq!(item.signature, "pub type Name = String;");
     }
 
     #[test]
-    fn const_drops_value_keeps_type() {
+    fn const_keeps_its_line_including_the_value() {
         let item = only("pub const MAX: u32 = 100;\n");
         assert_eq!(item.id.kind, Kind::Const);
         assert_eq!(item.id.name, "MAX");
-        assert_eq!(item.signature, "pub const MAX: u32");
+        assert_eq!(item.signature, "pub const MAX: u32 = 100;");
     }
 
     #[test]
-    fn static_keeps_mut_and_type() {
+    fn static_keeps_its_line() {
         let item = only("pub static mut COUNT: i64 = 0;\n");
         assert_eq!(item.id.kind, Kind::Static);
         assert_eq!(item.id.name, "COUNT");
-        assert_eq!(item.signature, "pub static mut COUNT: i64");
+        assert_eq!(item.signature, "pub static mut COUNT: i64 = 0;");
     }
 
     #[test]
@@ -637,7 +700,14 @@ mod tests {
         assert_eq!(items[0].id.name, "Client::close");
         assert_eq!(
             items[0].signature,
-            "pub fn Client::close(&mut self) -> Result<(), Error>"
+            "pub fn close(&mut self) -> Result<(), Error> { Ok(()) }"
+        );
+        assert_eq!(
+            items[0].placement,
+            Placement::Block(Block {
+                header: "impl Client<String> {".into(),
+                footer: "}".into(),
+            })
         );
     }
 
@@ -646,10 +716,7 @@ mod tests {
         let items = extract("impl Reader for Client {\n    fn read(&self) -> usize { 0 }\n}\n");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id.name, "<Client as Reader>::read");
-        assert_eq!(
-            items[0].signature,
-            "fn <Client as Reader>::read(&self) -> usize"
-        );
+        assert_eq!(items[0].signature, "fn read(&self) -> usize { 0 }");
     }
 
     #[test]
@@ -664,12 +731,9 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].id.kind, Kind::AssocType);
         assert_eq!(items[0].id.name, "<Counter as Iterator>::Item");
-        assert_eq!(items[0].signature, "type <Counter as Iterator>::Item = u32");
+        assert_eq!(items[0].signature, "type Item = u32;");
         assert_eq!(items[1].id.kind, Kind::Const);
-        assert_eq!(
-            items[1].signature,
-            "const <Counter as Iterator>::LIMIT: u32"
-        );
+        assert_eq!(items[1].signature, "const LIMIT: u32 = 5;");
         assert_eq!(items[2].id.kind, Kind::Method);
     }
 
@@ -697,7 +761,7 @@ mod tests {
         let items = extract("use std::io;\n#[derive(Debug)]\npub struct Foo {\n    x: u8,\n}\n");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id.kind, Kind::Struct);
-        assert_eq!(items[0].signature, "pub struct Foo");
+        assert_eq!(items[0].signature, "pub struct Foo {");
         assert_eq!(items[1].id.kind, Kind::Field);
     }
 

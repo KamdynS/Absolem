@@ -5,9 +5,27 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Nothing has been released yet. Everything below is queued for `0.1.0`.
-
 ## [Unreleased]
+
+### Added
+
+- `?` in the TUI unfolds the full keymap over the review, in the same
+  order and vocabulary as the footer.
+- The TUI's title names what it compared and how much moved —
+  `3 files · +2 ~4 -1 · origin/main...HEAD`.
+- A removed composite keeps the members it took with it, one level
+  down, so a deleted type shows its fields, variants, and methods.
+
+### Changed
+
+- Every rendered line is now the source line at that ref, verbatim.
+  Composites carry the braces the file writes, an `impl` member renders
+  under its `impl` header instead of a `<Type as Trait>::` prefix, and
+  an elided body is a dimmed `…` row. The synthesized single-line
+  signature is gone from all four frontends; `--json`'s `signature`
+  carries the verbatim declaration text instead (schema unchanged).
+
+## [0.1.0] - 2026-12-07
 
 ### Added
 

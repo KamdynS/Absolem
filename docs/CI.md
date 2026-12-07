@@ -18,38 +18,46 @@ renders as:
 **`store/legacy.go`** — deleted
 
 ```diff
-- func LegacyImport(path string) ([]Item, error)
-- const LegacyFormat = "csv-v1"
+-   func LegacyImport(path string) ([]Item, error) { return nil, nil }
+-   const LegacyFormat = "csv-v1"
 ```
 
 **`store/mem.go`**
 
 ```diff
-  type memStore struct
-    memStore.items map[string]Item
-    func (m *memStore) Get(ctx context.Context, sku string) (Item, error)
-    func (m *memStore) Put(ctx context.Context, item Item) error
-+   func (m *memStore) Reserve(ctx context.Context, sku string, qty int) error
+    type memStore struct{ items map[string]Item }
+
+    func (m *memStore) Get(ctx context.Context, sku string) (Item, error) {
+        …
+    }
+    func (m *memStore) Put(ctx context.Context, item Item) error {
+        …
+    }
++   func (m *memStore) Reserve(ctx context.Context, sku string, qty int) error {
+        …
++   }
 ```
 
 **`store/store.go`**
 
 ```diff
-  type Item struct
-    Item.SKU string
-    Item.Name string
-+   Item.PriceCents int64
-+   Item.Stock int
--   Item.Price int
+    type Item struct {
+        SKU        string
+        Name       string
++       PriceCents int64
++       Stock      int
+-       Price int
+    }
 
-  type Store interface
-    Store.Get(ctx context.Context, sku string) (Item, error)
-    Store.Put(ctx context.Context, item Item) error
-+   Store.Reserve(ctx context.Context, sku string, qty int) error
+    type Store interface {
+        Get(ctx context.Context, sku string) (Item, error)
+        Put(ctx context.Context, item Item) error
++       Reserve(ctx context.Context, sku string, qty int) error
+    }
 
-- func New() Store
-+ func New(opts ...Option) Store
-+ type Option func(*memStore)
+-   func New() Store { return &memStore{items: map[string]Item{}} }
++   func New(opts ...Option) Store { return &memStore{items: map[string]Item{}} }
++   type Option func(*memStore)
 ```
 ````
 

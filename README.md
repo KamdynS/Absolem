@@ -48,38 +48,50 @@ change looks like this:
 ```text
 $ absolem | cat
 src/event.rs
-
-    pub enum Event
-        Event::Added(String)
-        Event::Sold(String)
-      + Event::Restocked { sku: String, quantity: u32 }
-      - Event::Imported(String)
+    pub enum Event {
+        Added(String),
+        Sold(String),
+      + Restocked { sku: String, quantity: u32 },
+      - Imported(String),
+    }
 
 src/money.rs
-
-  + pub struct Money
-      + pub Money::0: u32
+  + pub struct Money(pub u32);
 
 src/store.rs
+    pub struct Item {
+        pub name: String,
+      ~ pub price: Money,
+          was: pub price: u32,
+    }
 
-    pub struct Item
-        pub Item::name: String
-      ~ pub Item::price: Money
-          was: pub Item::price: u32
+    pub struct MemoryStore {
+        items: HashMap<String, Item>,
+    }
 
-    pub struct MemoryStore
-        MemoryStore::items: HashMap<String, Item>
-      ~ fn <MemoryStore as Store>::get(&self, name: &str) -> Option<&Item>
-          was: fn <MemoryStore as Store>::get(&self, name: &str) -> Option<Item>
-        fn <MemoryStore as Store>::put(&mut self, item: Item) -> Result<(), String>
+    impl Store for MemoryStore {
+      ~ fn get(&self, name: &str) -> Option<&Item> {
+          was: fn get(&self, name: &str) -> Option<Item> {
+            …
+        }
+        fn put(&mut self, item: Item) -> Result<(), String> {
+            …
+        }
+    }
 
-    pub trait Store
-      ~ fn Store::get(&self, name: &str) -> Option<&Item>
-          was: fn Store::get(&self, name: &str) -> Option<Item>
-        fn Store::put(&mut self, item: Item) -> Result<(), String>
+    pub trait Store {
+      ~ fn get(&self, name: &str) -> Option<&Item>;
+          was: fn get(&self, name: &str) -> Option<Item>;
+        fn put(&mut self, item: Item) -> Result<(), String>;
+    }
 
-  ~ pub fn cheapest<'a, I>(items: I) -> Option<&'a Item> where I: IntoIterator<Item = &'a Item>
-      was: pub fn cheapest(items: &[Item]) -> Option<&Item>
+  ~ pub fn cheapest<'a, I>(items: I) -> Option<&'a Item>
+  ~ where
+      ~ I: IntoIterator<Item = &'a Item>
+  ~ {
+      was: pub fn cheapest(items: &[Item]) -> Option<&Item> {
+        …
+    }
 ```
 
 ## Usage
@@ -106,11 +118,17 @@ anything that looks like a flag) gets a plain "not a commit" error, and
 a shallow clone gets told how to fetch the history it's missing.
 
 Output marks each item `+` added, `-` removed, `~` modified (with the
-old signature beneath). A changed composite renders **whole** — every
-field, variant, or method listed, unchanged members as dimmed context,
-the changes in place. A deleted file lists everything it took with it.
-Files whose API shape did not move are omitted; a body-only change
-reports exactly that: no structural changes. When no Go or Rust file
+old declaration beneath). Every line printed is the file's own text at
+that ref: a composite carries the braces the source writes, a method
+sits under the `impl` it belongs to, and an elided body is a `…` row
+where the source has one. Nothing is reformatted or invented, so the listing
+reads as the code it came from rather than a second notation — and it
+is a listing, not a unit that compiles. A changed composite renders
+**whole** — every field, variant, or method listed, unchanged members
+as dimmed context, the changes in place. A deleted file lists
+everything it took with it. Files whose API shape did not move are
+omitted; a body-only change reports exactly that: no structural
+changes. When no Go or Rust file
 changed at all, absolem says so rather than vouching for a surface it
 never looked at.
 
@@ -130,7 +148,7 @@ press: first the definition header, another `Tab` on it for its
 members, and so on down (cycles are guarded), resolved by name against
 the whole tree at head. Unfolded rows are first-class: cursor onto
 them, `Enter` to open one at its declaration. `gr` shows references —
-every item whose signature mentions the current type unfolds as a
+every item whose declaration mentions the current type unfolds as a
 jumpable list. When a name has competing definitions the header says so
 ("1 of 3 definitions") rather than guessing silently. The review paints
 at once; the tree at head is indexed in the background, and a `Tab` or

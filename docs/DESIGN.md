@@ -146,6 +146,10 @@ Landed so far:
   unchanged members dimmed, so the diff reads like the type it changed;
   a removed composite carries its members as removed rows, one level
   down.
+- Verbatim rendering: every displayed line is the source line at that
+  ref, braces and `impl` headers included, with an elided body standing
+  as a `…` row. The producer slices the text it already parsed; the
+  frontends only choose indentation and the gutter.
 
 - The reference graph is navigable: expansion rows are first-class
   (identity-keyed, recursive, cycle-guarded, jumpable), `gr` inverts the

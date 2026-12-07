@@ -4,6 +4,7 @@ mod core;
 mod git;
 mod item;
 mod json;
+mod layout;
 mod markdown;
 mod producer;
 mod render;
@@ -936,7 +937,7 @@ mod tests {
             contents,
             ..Default::default()
         };
-        assert_eq!(render_all(&git), "new.go\n  + func F()\n");
+        assert_eq!(render_all(&git), "new.go\n  + func F() {}\n");
     }
 
     #[test]
@@ -971,7 +972,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        assert_eq!(render_all(&git), "DELETED gone.go\n  - func F()\n");
+        assert_eq!(render_all(&git), "DELETED gone.go\n  - func F() {}\n");
     }
 
     #[test]
@@ -995,7 +996,7 @@ mod tests {
         };
         assert_eq!(
             render_all(&git),
-            "f.go\n  ~ func F(x int)\n      was: func F()\n  + func H()\n"
+            "f.go\n  ~ func F(x int) {}\n      was: func F() {}\n  + func H() {}\n"
         );
     }
 
@@ -1073,7 +1074,7 @@ mod tests {
         };
         assert_eq!(
             render_all(&git),
-            "a.go\n  + func A()\n\nb.go\n  + func B()\n"
+            "a.go\n  + func A() {}\n\nb.go\n  + func B() {}\n"
         );
     }
 
@@ -1103,7 +1104,7 @@ mod tests {
             contents,
             ..Default::default()
         };
-        assert_eq!(render_all(&git), "b.go\n  + func B()\n");
+        assert_eq!(render_all(&git), "b.go\n  + func B() {}\n");
     }
 
     #[test]
