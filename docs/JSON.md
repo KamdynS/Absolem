@@ -16,13 +16,16 @@ scripts. Object key order is not significant.
 | `skipped`     | integer         | Changed files no producer supports. |
 | `unparseable` | array of string | Changed files a producer could not parse, by path. Their surface is unknown, so they are absent from `files`. |
 | `files`       | array of File   | Files whose API surface changed, in diff order. |
+| `tests_excluded` | integer      | Optional. Changed files whose only structural change was test code, left out by `--no-tests`. Absent without the flag, so a run that shows tests writes what it wrote before this existed. |
 | `resolution`  | object          | Optional. What resolution achieved; see below. Absent when no language server was found, and on reviews with no reference edges or no Go in the change. |
 
 `analyzed`, `skipped`, and `unparseable` partition the changed files.
 They tell an empty `files` apart: `analyzed: 0` with an empty
 `unparseable` means nothing could be analyzed; `analyzed > 0` means the
 surface is untouched. An unparseable file is neither — its surface is
-unknown.
+unknown. A test-only file is counted in `analyzed` and also in
+`tests_excluded`, so a review left empty entirely by `--no-tests` reads
+as `analyzed == tests_excluded` rather than as an untouched surface.
 
 ### `resolution`
 
@@ -186,6 +189,13 @@ added and nothing else changed:
 {"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"HEAD","mode":"..."},"analyzed":0,"skipped":0,"unparseable":["broken.go"],"files":[]}
 ```
 
+`absolem main --json --no-tests`, where the change added `client_test.go`
+and touched nothing else:
+
+```json
+{"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"HEAD","mode":"..."},"analyzed":1,"skipped":0,"unparseable":[],"tests_excluded":1,"files":[]}
+```
+
 ## Compatibility
 
 `version` changes only on a breaking change. Within a version, consumers
@@ -199,6 +209,6 @@ new one.
 **Additive, no bump:** new fields on any object; new `kind` values (as
 languages and producers land); new `tier` values. Consumers should
 ignore unknown fields and tolerate unknown `kind` and `tier` values. The
-`resolution` object and the per-item `resolved` array arrived this way:
-`refs` keeps its type and meaning, and a document written without them is
-what earlier releases wrote.
+`resolution` object, the per-item `resolved` array, and `tests_excluded`
+arrived this way: `refs` keeps its type and meaning, and a document
+written without them is what earlier releases wrote.

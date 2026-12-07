@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--no-tests` leaves test code out of the review: Go `_test.go` files
+  and `Test…`/`Benchmark…`/`Fuzz…`/`Example…` functions, Rust files under
+  a `tests/` directory and items inside a `#[cfg(test)]` module or
+  carrying `#[test]`, `#[tokio::test]`, or `#[rstest]`. Extraction takes
+  the choice as an option, so the core, the IR, and every frontend are
+  unchanged. A test-only file disappears rather than rendering as an
+  empty block, and a review left empty by the flag says the change was
+  test code instead of calling the surface untouched; `--json` reports
+  the count as `tests_excluded`. Without the flag, nothing changes.
 - The TUI navigates resolved edges. With `gopls` on the PATH, `Tab` and
   `gd` follow a Go type reference to the definition the server names —
   another package, or a file outside the reviewed tree (the standard

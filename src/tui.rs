@@ -1722,6 +1722,7 @@ mod tests {
         analyzed: 1,
         skipped: 0,
         unparseable: 0,
+        tests: 0,
     };
 
     /// `render_lines` with no expansions and an empty index.
@@ -1782,6 +1783,7 @@ mod tests {
             analyzed: 0,
             skipped: 5,
             unparseable: 0,
+            tests: 0,
         };
         let rendered = render_covering(&[], coverage);
         assert_eq!(

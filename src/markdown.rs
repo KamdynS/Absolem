@@ -236,6 +236,7 @@ mod tests {
                 analyzed: review.len().max(1),
                 skipped: 0,
                 unparseable: 0,
+                tests: 0,
             },
         )
     }
@@ -276,6 +277,7 @@ mod tests {
             analyzed: 0,
             skipped: 2,
             unparseable: 0,
+            tests: 0,
         };
         assert_eq!(
             render_covering(&[], coverage),
@@ -551,6 +553,7 @@ mod tests {
             analyzed: 2,
             skipped: 0,
             unparseable: 0,
+            tests: 0,
         };
         let full = render_covering(&review, coverage);
         let fits = render_limited(&review, coverage, full.len() + NOTE_RESERVE);

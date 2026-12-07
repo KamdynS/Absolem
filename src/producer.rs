@@ -35,11 +35,70 @@ pub(crate) fn parse_clean(parser: &mut Parser, source: &str) -> Result<Tree, Pro
     Ok(tree)
 }
 
+/// What extraction leaves out of a surface, decided at the composition
+/// root from the CLI. The option changes which items a ref's surface
+/// holds; the diff, the IR, and the frontends stay as they were.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExtractOptions {
+    /// Whether test code belongs in the surface.
+    pub(crate) include_tests: bool,
+}
+
+impl ExtractOptions {
+    /// Today's behaviour: a surface holds everything the file declares,
+    /// tests included.
+    pub(crate) const fn all() -> Self {
+        Self {
+            include_tests: true,
+        }
+    }
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// One extraction's result: the surface, and whether test code was left
+/// out of it. The composition root needs the second fact to say an empty
+/// review is empty because the change was tests, not because the surface
+/// held still.
+pub(crate) struct Extraction {
+    pub(crate) surface: Surface,
+    pub(crate) tests_excluded: bool,
+}
+
+impl Extraction {
+    /// A side with no content to extract: the missing side of an added
+    /// or deleted file.
+    pub(crate) fn missing() -> Self {
+        Self {
+            surface: Surface::new(),
+            tests_excluded: false,
+        }
+    }
+
+    /// A file that is test code whole, so nothing of it belongs to the
+    /// surface.
+    pub(crate) fn tests_only() -> Self {
+        Self {
+            surface: Surface::new(),
+            tests_excluded: true,
+        }
+    }
+}
+
 /// A syntactic producer for one language: parses source at a path into the
 /// structural `Surface`. Object-safe so a heterogeneous `Registry` can hold
 /// producers for different languages behind one extraction path.
 pub(crate) trait Producer {
-    fn extract(&mut self, path: &Path, source: &str) -> Result<Surface, ProducerError>;
+    fn extract(
+        &mut self,
+        path: &Path,
+        source: &str,
+        options: ExtractOptions,
+    ) -> Result<Extraction, ProducerError>;
 }
 
 /// Maps a file extension to the producer that handles it. The one place
@@ -225,15 +284,19 @@ mod tests {
         let go = registry
             .for_path(Path::new("f.go"))
             .unwrap()
-            .extract(Path::new("f.go"), "package p\nfunc F() {}\n")
+            .extract(
+                Path::new("f.go"),
+                "package p\nfunc F() {}\n",
+                ExtractOptions::all(),
+            )
             .unwrap();
-        assert_eq!(go.iter().count(), 1);
+        assert_eq!(go.surface.iter().count(), 1);
 
         let rust = registry
             .for_path(Path::new("f.rs"))
             .unwrap()
-            .extract(Path::new("f.rs"), "pub fn f() {}\n")
+            .extract(Path::new("f.rs"), "pub fn f() {}\n", ExtractOptions::all())
             .unwrap();
-        assert_eq!(rust.iter().count(), 1);
+        assert_eq!(rust.surface.iter().count(), 1);
     }
 }

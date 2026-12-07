@@ -114,16 +114,21 @@ pub(crate) enum FileChangeKind {
     Unparseable,
 }
 
-/// How much of a change the review covers, in three disjoint buckets:
-/// changed files whose two sides parsed and diffed, changed files skipped
-/// because no producer supports them, and changed files a producer could
-/// not parse. Lets an empty review tell "nothing to analyze" from "surface
-/// untouched", and keeps a parse failure out of both.
+/// How much of a change the review covers: changed files whose two sides
+/// parsed and diffed, changed files skipped because no producer supports
+/// them, changed files a producer could not parse, and — among the
+/// analyzed ones — changed files whose only structural change was test
+/// code, left out by `--no-tests`. Lets an empty review tell "nothing to
+/// analyze" from "surface untouched", keeps a parse failure out of both,
+/// and says when the change was tests rather than vouch for a surface it
+/// never showed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
     pub(crate) analyzed: usize,
     pub(crate) skipped: usize,
     pub(crate) unparseable: usize,
+    /// Test-only files among `analyzed`.
+    pub(crate) tests: usize,
 }
 
 /// A review's fidelity: how its Surfaces were produced.
