@@ -46,11 +46,19 @@ unknown.
 | `status`    | string         | `"added"`, `"removed"`, `"modified"`, or `"unchanged"` (context: a composite whose members changed carries all of them). |
 | `kind`      | string         | `function`, `method`, `struct`, `interface`, `type`, `type_alias`, `const`, `var`, `enum`, `trait`, `static`, `field`, `interface_method`, `variant`, `trait_method`, `assoc_type`. |
 | `name`      | string         | Name; members are qualified, e.g. `"Client.retries"`. |
-| `signature` | string         | The declaration's signature, without a body. |
+| `signature` | string         | The declaration as written at that ref, verbatim: whole source lines, the first line's indentation removed, and any body or initializer on later lines elided. May span lines. |
 | `line`      | integer        | 1-based line: head side, or base side for a removed item. |
-| `refs`      | array of string | Type names the signature mentions. |
+| `refs`      | array of string | Type names the declaration mentions. |
 | `members`   | array of Item  | Fields, variants, and interface/trait methods; a `removed` composite carries its members as `removed`, one level down. |
 | `before`    | object         | Only on `modified`: the base side's `signature` and `line`. |
+
+`signature` is the file's own text, not a rendered or normalized form:
+braces the source writes are part of it, a Go method keeps the receiver
+it was declared with, and a body that starts on a later line is simply
+absent. Earlier releases (through 0.1.0) carried a synthesized
+single-line signature such as `Client.retries int`; the field's type
+and position are unchanged, so the schema version stays at 3. Consumers
+that key on `kind` and `name` — the stable identity — are unaffected.
 
 ## Examples
 
@@ -75,23 +83,23 @@ unknown.
           "status": "unchanged",
           "kind": "struct",
           "name": "Client",
-          "signature": "type Client struct",
+          "signature": "type Client struct {",
           "line": 3,
           "refs": [],
           "members": [
-            { "status": "unchanged", "kind": "field", "name": "Client.timeout", "signature": "Client.timeout int", "line": 4, "refs": [], "members": [] },
-            { "status": "added", "kind": "field", "name": "Client.retries", "signature": "Client.retries int", "line": 5, "refs": [], "members": [] }
+            { "status": "unchanged", "kind": "field", "name": "Client.timeout", "signature": "timeout int", "line": 4, "refs": [], "members": [] },
+            { "status": "added", "kind": "field", "name": "Client.retries", "signature": "retries int", "line": 5, "refs": [], "members": [] }
           ]
         },
         {
           "status": "modified",
           "kind": "function",
           "name": "Dial",
-          "signature": "func Dial(addr string, retries int) *Client",
+          "signature": "func Dial(addr string, retries int) *Client {",
           "line": 8,
           "refs": ["Client"],
           "members": [],
-          "before": { "signature": "func Dial(addr string) *Client", "line": 7 }
+          "before": { "signature": "func Dial(addr string) *Client {", "line": 7 }
         }
       ]
     },
@@ -99,7 +107,7 @@ unknown.
       "path": "old.rs",
       "status": "deleted",
       "items": [
-        { "status": "removed", "kind": "function", "name": "legacy", "signature": "pub fn legacy() -> u8", "line": 1, "refs": [], "members": [] }
+        { "status": "removed", "kind": "function", "name": "legacy", "signature": "pub fn legacy() -> u8 {", "line": 1, "refs": [], "members": [] }
       ]
     }
   ]
