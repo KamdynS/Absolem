@@ -10,16 +10,18 @@
 
 use std::io::{self, Write};
 
-use crate::core::{ChangeSet, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::render::empty_note;
 
-pub(crate) fn render_markdown(out: &mut impl Write, review: &[FileChange]) -> io::Result<()> {
+pub(crate) fn render_markdown(
+    out: &mut impl Write,
+    review: &[FileChange],
+    coverage: Coverage,
+) -> io::Result<()> {
     writeln!(out, "### absolem — shape of the change")?;
     if review.is_empty() {
         writeln!(out)?;
-        writeln!(
-            out,
-            "_No structural changes — the API surface is untouched._"
-        )?;
+        writeln!(out, "_{}_", empty_note(coverage))?;
         return Ok(());
     }
     for file in review {
@@ -107,8 +109,18 @@ mod tests {
     }
 
     fn render(review: &[FileChange]) -> String {
+        render_covering(
+            review,
+            Coverage {
+                analyzed: review.len().max(1),
+                skipped: 0,
+            },
+        )
+    }
+
+    fn render_covering(review: &[FileChange], coverage: Coverage) -> String {
         let mut buf = Vec::new();
-        render_markdown(&mut buf, review).unwrap();
+        render_markdown(&mut buf, review, coverage).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -117,6 +129,18 @@ mod tests {
         assert_eq!(
             render(&[]),
             "### absolem — shape of the change\n\n_No structural changes — the API surface is untouched._\n"
+        );
+    }
+
+    #[test]
+    fn empty_review_with_nothing_analyzed_counts_the_skipped_files() {
+        let coverage = Coverage {
+            analyzed: 0,
+            skipped: 2,
+        };
+        assert_eq!(
+            render_covering(&[], coverage),
+            "### absolem — shape of the change\n\n_No Go or Rust files changed (2 other files skipped)._\n"
         );
     }
 

@@ -7,22 +7,28 @@
 //! The document carries a `version` so consumers can detect shape drift.
 //! Schema v2: files carry `items` — blocks with a `status` (including
 //! `unchanged` context members), nested `members`, and the `refs` a
-//! signature mentions.
+//! signature mentions. `skipped` counts the changed files no producer
+//! supports; it is additive, so it rides v2 until the next bump.
 
 use std::io::{self, Write};
 
 use serde_json::{Value, json};
 
-use crate::core::{FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::core::{Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
 
 /// Bump when the emitted shape changes incompatibly.
 const SCHEMA_VERSION: u32 = 2;
 
-pub(crate) fn render_json(out: &mut impl Write, review: &[FileChange]) -> io::Result<()> {
+pub(crate) fn render_json(
+    out: &mut impl Write,
+    review: &[FileChange],
+    coverage: Coverage,
+) -> io::Result<()> {
     let files: Vec<Value> = review.iter().map(file_json).collect();
     let doc = json!({
         "version": SCHEMA_VERSION,
         "files": files,
+        "skipped": coverage.skipped,
     });
     serde_json::to_writer(&mut *out, &doc).map_err(io::Error::other)?;
     writeln!(out)
@@ -97,20 +103,36 @@ mod tests {
     }
 
     fn render(review: &[FileChange]) -> Value {
+        render_covering(review, Coverage::default())
+    }
+
+    fn render_covering(review: &[FileChange], coverage: Coverage) -> Value {
         let mut buf = Vec::new();
-        render_json(&mut buf, review).unwrap();
+        render_json(&mut buf, review, coverage).unwrap();
         serde_json::from_slice(&buf).unwrap()
     }
 
     #[test]
     fn empty_review_is_versioned_with_no_files() {
-        assert_eq!(render(&[]), json!({ "version": 2, "files": [] }));
+        assert_eq!(
+            render(&[]),
+            json!({ "version": 2, "files": [], "skipped": 0 })
+        );
+    }
+
+    #[test]
+    fn skipped_files_are_counted() {
+        let coverage = Coverage {
+            analyzed: 0,
+            skipped: 4,
+        };
+        assert_eq!(render_covering(&[], coverage)["skipped"], json!(4));
     }
 
     #[test]
     fn output_ends_with_a_newline() {
         let mut buf = Vec::new();
-        render_json(&mut buf, &[]).unwrap();
+        render_json(&mut buf, &[], Coverage::default()).unwrap();
         assert_eq!(buf.last(), Some(&b'\n'));
     }
 
@@ -146,6 +168,7 @@ mod tests {
             render(&review),
             json!({
                 "version": 2,
+                "skipped": 0,
                 "files": [{
                     "path": "f.go",
                     "status": "changed",
@@ -193,6 +216,7 @@ mod tests {
             render(&review),
             json!({
                 "version": 2,
+                "skipped": 0,
                 "files": [{ "path": "gone.rs", "status": "deleted", "items": [] }],
             })
         );

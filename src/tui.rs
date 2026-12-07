@@ -29,7 +29,9 @@ use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::core::{FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex};
+use crate::core::{
+    Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex,
+};
 use crate::item::{ItemId, Line as SourceLine};
 
 /// The authority to open the user's editor at a location. The TUI can
@@ -245,6 +247,8 @@ struct App {
     /// The review being displayed — kept so the pane can re-render when
     /// an expansion toggles.
     review: Vec<FileChange>,
+    /// What the review covers — words the placeholder when it is empty.
+    coverage: Coverage,
     /// The head-wide index expansions resolve against.
     index: TypeIndex,
     /// Where `index` arrives from while it is still being built.
@@ -277,9 +281,10 @@ struct App {
 }
 
 impl App {
-    fn new(review: &[FileChange], index: TypeIndex) -> Self {
+    fn new(review: &[FileChange], coverage: Coverage, index: TypeIndex) -> Self {
         let mut app = Self {
             review: review.to_vec(),
+            coverage,
             index,
             pending_index: None,
             expanded: HashSet::new(),
@@ -318,6 +323,7 @@ impl App {
         } = render_lines(
             &self.review,
             &RenderCtx {
+                coverage: self.coverage,
                 expanded: &self.expanded,
                 usages_open: &self.usages_open,
                 index: &self.index,
@@ -768,9 +774,10 @@ fn has_users(view: &ItemView, path: &RowPath, index: &TypeIndex) -> bool {
         .any(|u| u.item.id != view.item.id && !path.contains(&u.item.id))
 }
 
-/// What the row builders consult: which rows are unfolded in each
-/// direction, and the index that resolves both.
+/// What the row builders consult: what the review covers, which rows
+/// are unfolded in each direction, and the index that resolves both.
 struct RenderCtx<'a> {
+    coverage: Coverage,
     expanded: &'a HashSet<RowPath>,
     usages_open: &'a HashSet<RowPath>,
     index: &'a TypeIndex,
@@ -994,7 +1001,7 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
     let mut b = LineBuilder::default();
     if review.is_empty() {
         b.lines
-            .push(Line::from("No structural changes — the API surface is untouched.").dim());
+            .push(Line::from(crate::render::empty_note(ctx.coverage)).dim());
         return b.into_rendered();
     }
     for (i, file) in review.iter().enumerate() {
@@ -1074,10 +1081,11 @@ fn summarize(review: &[FileChange]) -> String {
 /// pumps key events, and restores the terminal on the way out.
 pub(crate) fn run(
     review: &[FileChange],
+    coverage: Coverage,
     index: Receiver<TypeIndex>,
     editor: &impl EditorLauncher,
 ) -> io::Result<()> {
-    let mut app = App::new(review, TypeIndex::default());
+    let mut app = App::new(review, coverage, TypeIndex::default());
     app.pending_index = Some(index);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, editor);
@@ -1271,16 +1279,27 @@ mod tests {
 
     /// `App` with an empty type index — expansion is exercised separately.
     fn app(review: &[FileChange]) -> App {
-        App::new(review, TypeIndex::default())
+        App::new(review, ANALYZED, TypeIndex::default())
     }
+
+    /// A review whose one changed file was analyzed.
+    const ANALYZED: Coverage = Coverage {
+        analyzed: 1,
+        skipped: 0,
+    };
 
     /// `render_lines` with no expansions and an empty index.
     fn render(review: &[FileChange]) -> Rendered {
+        render_covering(review, ANALYZED)
+    }
+
+    fn render_covering(review: &[FileChange], coverage: Coverage) -> Rendered {
         let (expanded, usages_open) = (HashSet::new(), HashSet::new());
         let index = TypeIndex::default();
         render_lines(
             review,
             &RenderCtx {
+                coverage,
                 expanded: &expanded,
                 usages_open: &usages_open,
                 index: &index,
@@ -1319,6 +1338,19 @@ mod tests {
             "No structural changes — the API surface is untouched."
         );
         assert_eq!(rendered.stops, [] as [u16; 0]);
+    }
+
+    #[test]
+    fn empty_review_with_nothing_analyzed_counts_the_skipped_files() {
+        let coverage = Coverage {
+            analyzed: 0,
+            skipped: 5,
+        };
+        let rendered = render_covering(&[], coverage);
+        assert_eq!(
+            text(&rendered.lines[0]),
+            "No Go or Rust files changed (5 other files skipped)."
+        );
     }
 
     #[test]
@@ -1709,7 +1741,7 @@ mod tests {
 
         let mut connect = item("Connect", "func Connect() *Client");
         connect.refs = vec![crate::item::TypeRef("Client".into())];
-        App::new(&[changed("a.go", vec![added(connect)])], index)
+        App::new(&[changed("a.go", vec![added(connect)])], ANALYZED, index)
     }
 
     #[test]
@@ -1809,7 +1841,7 @@ mod tests {
 
         let mut f = item("Walk", "func Walk(n Node)");
         f.refs = vec![crate::item::TypeRef("Node".into())];
-        let mut app = App::new(&[changed("a.go", vec![added(f)])], index);
+        let mut app = App::new(&[changed("a.go", vec![added(f)])], ANALYZED, index);
         app.viewport_height = 30;
 
         // Expand the review row: Node's definition unfolds.
@@ -1870,6 +1902,7 @@ mod tests {
                 "a.go",
                 vec![modified(item("Client", "type Client struct"), client)],
             )],
+            ANALYZED,
             index,
         );
         app.viewport_height = 20;
