@@ -654,6 +654,17 @@ fn line_text(line: &Line<'_>) -> String {
     line.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
+/// A declaration on one line, for the navigation rows that annotate an
+/// item rather than display it: `Tab` expansions and `gr` references.
+fn one_line(signature: &str) -> String {
+    signature
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The two sides of a modified signature as spans, with the tokens that
 /// differ marked: struck out on the old side, bold and underlined on
 /// the new. A hand-rolled token LCS — signatures are one line, so the
@@ -849,64 +860,102 @@ impl LineBuilder {
         }
     }
 
-    /// One review row at `indent`: status marker and color by status,
-    /// unchanged context dimmed, a modified row's old signature beneath,
-    /// and whatever the row has unfolded below it.
-    fn item_row(&mut self, view: &ItemView, indent: usize, parent: &RowPath, ctx: &RenderCtx) {
-        let pad = " ".repeat(indent);
-        let sig = &view.item.signature;
+    /// One layout line the cursor cannot land on: a blank separator, a
+    /// brace, an elision, or a continuation of a declaration.
+    fn frame_row(&mut self, row: &crate::layout::Line<'_>) {
+        let pad = " ".repeat(row.indent);
+        let line = match row.marker {
+            crate::layout::Marker::Blank => Line::default(),
+            crate::layout::Marker::Added => Line::from(format!("{pad}+ {}", row.text)).green(),
+            crate::layout::Marker::Removed => Line::from(format!("{pad}- {}", row.text)).red(),
+            crate::layout::Marker::Modified => Line::from(format!("{pad}~ {}", row.text)).yellow(),
+            crate::layout::Marker::Unchanged => Line::from(format!("{pad}  {}", row.text)).dim(),
+            crate::layout::Marker::Before => {
+                Line::from(format!("{pad}    was: {}", row.text)).dim()
+            }
+        };
+        self.lines.push(line);
+    }
+
+    /// One item and every line of it: the declaration as written, its
+    /// base side beneath a modified row, then whatever the row unfolded.
+    /// Returns the index of the first row after the item's.
+    fn item_group(
+        &mut self,
+        rows: &[crate::layout::Line<'_>],
+        start: usize,
+        parent: &RowPath,
+        ctx: &RenderCtx,
+    ) -> usize {
+        let Some(view) = rows[start].view else {
+            return start + 1;
+        };
+        let mut end = start;
+        while end < rows.len() && rows[end].view.is_some_and(|v| std::ptr::eq(v, view)) {
+            end += 1;
+        }
+        let indent = rows[start].indent;
         let row_path = parent.child(&view.item.id);
         let expandable = can_expand(view, &row_path, ctx.index);
         let referenced = has_users(view, &row_path, ctx.index);
-        match &view.status {
-            ItemStatus::Added => {
-                self.stop(
-                    Line::from(format!("{pad}+ {sig}")).green(),
-                    Some(jump(view)),
-                    expandable,
-                    referenced,
-                    Some(row_path.clone()),
-                );
+        let new: Vec<&crate::layout::Line<'_>> =
+            rows[start..end].iter().filter(|row| !row.before).collect();
+        let old: Vec<&crate::layout::Line<'_>> =
+            rows[start..end].iter().filter(|row| row.before).collect();
+        let (marker, style) = match &view.status {
+            ItemStatus::Added => ("+", Style::default().green()),
+            ItemStatus::Removed => ("-", Style::default().red()),
+            ItemStatus::Modified { .. } => ("~", Style::default().yellow()),
+            ItemStatus::Unchanged => (" ", Style::default().dim()),
+        };
+        // Word-level diff: what changed within a one-line declaration is
+        // marked, so the eye needn't compare the two lines.
+        let paired = new.len() == 1 && old.len() == 1;
+        let jump = match &view.status {
+            // A removed item no longer exists on the head side.
+            ItemStatus::Removed => None,
+            _ => Some(jump(view)),
+        };
+        for (i, line) in new.iter().enumerate() {
+            let pad = " ".repeat(line.indent);
+            let mut spans = vec![Span::raw(format!("{pad}{marker} "))];
+            if paired && matches!(view.status, ItemStatus::Modified { .. }) {
+                let (_, after) = modified_spans(old[0].text, line.text);
+                spans.extend(after);
+            } else {
+                spans.push(Span::raw(line.text.to_owned()));
             }
-            ItemStatus::Removed => {
-                // A removed item no longer exists on the head side:
-                // nowhere to jump.
+            let rendered = Line::from(spans).style(style);
+            if i == 0 {
                 self.stop(
-                    Line::from(format!("{pad}- {sig}")).red(),
-                    None,
+                    rendered,
+                    jump.clone(),
                     expandable,
                     referenced,
                     Some(row_path.clone()),
                 );
-            }
-            ItemStatus::Modified { before } => {
-                // Word-level diff: what changed within the signature is
-                // marked, so the eye needn't compare the two lines.
-                let (before_spans, after_spans) = modified_spans(&before.signature, sig);
-                let mut row = vec![Span::raw(format!("{pad}~ "))];
-                row.extend(after_spans);
-                self.stop(
-                    Line::from(row).yellow(),
-                    Some(jump(view)),
-                    expandable,
-                    referenced,
-                    Some(row_path.clone()),
-                );
-                let mut was = vec![Span::raw(format!("{pad}    was: "))];
-                was.extend(before_spans);
-                self.lines.push(Line::from(was).dim());
-            }
-            ItemStatus::Unchanged => {
-                self.stop(
-                    Line::from(format!("{pad}  {sig}")).dim(),
-                    Some(jump(view)),
-                    expandable,
-                    referenced,
-                    Some(row_path.clone()),
-                );
+            } else {
+                self.lines.push(rendered);
             }
         }
+        for (i, line) in old.iter().enumerate() {
+            let pad = " ".repeat(line.indent);
+            let prefix = if i == 0 {
+                format!("{pad}    was: ")
+            } else {
+                format!("{pad}        ")
+            };
+            let mut spans = vec![Span::raw(prefix)];
+            if paired {
+                let (before_spans, _) = modified_spans(line.text, new[0].text);
+                spans.extend(before_spans);
+            } else {
+                spans.push(Span::raw(line.text.to_owned()));
+            }
+            self.lines.push(Line::from(spans).dim());
+        }
         self.unfolded(view, indent, &row_path, ctx);
+        end
     }
 
     /// The definitions of the types `view` references, unfolded beneath
@@ -957,7 +1006,7 @@ impl LineBuilder {
         let expandable = !def.members.is_empty() || can_expand(def, &def_path, ctx.index);
         self.stop(
             Line::from(vec![
-                Span::raw(format!("{pad}▸ {}", def.item.signature)),
+                Span::raw(format!("{pad}▸ {}", one_line(&def.item.signature))),
                 Span::raw(at).dim(),
             ])
             .cyan(),
@@ -970,7 +1019,7 @@ impl LineBuilder {
             for member in &def.members {
                 let member_path = def_path.child(&member.item.id);
                 self.stop(
-                    Line::from(format!("{pad}  {}", member.item.signature))
+                    Line::from(format!("{pad}  {}", one_line(&member.item.signature)))
                         .cyan()
                         .dim(),
                     Some(jump(member)),
@@ -1001,7 +1050,7 @@ impl LineBuilder {
             let at = format!("  · {}:{}", user.item.id.path.display(), user.item.line);
             self.stop(
                 Line::from(vec![
-                    Span::raw(format!("{pad}◂ {}", user.item.signature)),
+                    Span::raw(format!("{pad}◂ {}", one_line(&user.item.signature))),
                     Span::raw(at).dim(),
                 ])
                 .magenta(),
@@ -1075,17 +1124,16 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
             }
         };
         let root = RowPath::default();
-        let mut prev_was_composite = false;
-        for block in &changeset.blocks {
-            let composite = !block.members.is_empty();
-            if composite || prev_was_composite {
-                b.lines.push(Line::default());
+        let rows = crate::layout::lines(changeset);
+        let mut i = 0;
+        while i < rows.len() {
+            let row = &rows[i];
+            if row.lead && !row.before && row.view.is_some() {
+                i = b.item_group(&rows, i, &root, ctx);
+            } else {
+                b.frame_row(row);
+                i += 1;
             }
-            b.item_row(block, 2, &root, ctx);
-            for member in &block.members {
-                b.item_row(member, 6, &root, ctx);
-            }
-            prev_was_composite = composite;
         }
     }
     b.into_rendered()
@@ -1354,7 +1402,7 @@ mod tests {
 
     use super::*;
     use crate::core::ChangeSet;
-    use crate::item::{Item, ItemId, Kind};
+    use crate::item::{Item, ItemId, Kind, Placement};
 
     fn item(name: &str, sig: &str) -> Item {
         Item {
@@ -1364,10 +1412,13 @@ mod tests {
                 name: name.into(),
             },
             signature: sig.into(),
+            shape: sig.into(),
             // Qualified: `Line` unqualified is ratatui's in this module.
             line: crate::item::Line(1),
             parent: None,
             refs: Vec::new(),
+            placement: Placement::TopLevel,
+            footer: None,
         }
     }
 
@@ -1388,7 +1439,12 @@ mod tests {
     }
 
     fn modified(before: Item, after: Item) -> ItemView {
-        leaf(ItemStatus::Modified { before }, after)
+        leaf(
+            ItemStatus::Modified {
+                before: Box::new(before),
+            },
+            after,
+        )
     }
 
     fn changed(path: &str, blocks: Vec<ItemView>) -> FileChange {
@@ -1524,30 +1580,29 @@ mod tests {
     }
 
     #[test]
-    fn removed_composite_indents_its_members_under_the_removal_row() {
-        let block = ItemView {
+    fn a_removed_composite_keeps_its_members_inside_its_braces() {
+        let mut field = removed(item("Client.timeout", "timeout int"));
+        field.item.placement = Placement::Body;
+        let mut block = ItemView {
             status: ItemStatus::Removed,
-            item: item("Client", "type Client struct"),
-            members: vec![
-                removed(item("Client.timeout", "Client.timeout int")),
-                removed(item("Client.Close", "func (c Client) Close() error")),
-            ],
+            item: item("Client", "type Client struct {"),
+            members: vec![field],
         };
+        block.item.footer = Some("}".into());
         let rendered = render(&[changed("client.go", vec![block])]);
         let lines: Vec<String> = rendered.lines.iter().map(text).collect();
         assert_eq!(
             lines,
             vec![
                 "client.go",
-                "",
-                "  - type Client struct",
-                "      - Client.timeout int",
-                "      - func (c Client) Close() error",
+                "  - type Client struct {",
+                "      - timeout int",
+                "  - }",
             ]
         );
-        // Every row is a stop; only the surviving file header can be
-        // jumped to, so removed rows have nowhere to go.
-        assert_eq!(rendered.stops, vec![0, 2, 3, 4]);
+        // Only the surviving file header can be jumped to, so removed
+        // rows have nowhere to go.
+        assert_eq!(rendered.stops, vec![0, 1, 2]);
         assert!(rendered.jumps[1..].iter().all(Option::is_none));
     }
 

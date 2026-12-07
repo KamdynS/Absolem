@@ -108,7 +108,7 @@ mod tests {
 
     use super::*;
     use crate::core::{ChangeSet, Coverage, Tier};
-    use crate::item::{Item, ItemId, Kind, Line, TypeRef};
+    use crate::item::{Item, ItemId, Kind, Line, Placement, TypeRef};
 
     fn item(name: &str, kind: Kind, sig: &str, line: u32) -> Item {
         Item {
@@ -118,9 +118,12 @@ mod tests {
                 name: name.into(),
             },
             signature: sig.into(),
+            shape: sig.into(),
             line: Line(line),
             parent: None,
             refs: Vec::new(),
+            placement: Placement::TopLevel,
+            footer: None,
         }
     }
 
@@ -233,7 +236,7 @@ mod tests {
             item: item("Kind", Kind::Enum, "pub enum Kind", 10),
             members: vec![ItemView {
                 status: ItemStatus::Modified {
-                    before: item("Kind::A", Kind::Variant, "Kind::A", 11),
+                    before: Box::new(item("Kind::A", Kind::Variant, "Kind::A", 11)),
                 },
                 item: item("Kind::A", Kind::Variant, "Kind::A(u8)", 12),
                 members: Vec::new(),

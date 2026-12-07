@@ -9,13 +9,16 @@
 //! and removed lines red; a long fence folds under `<details>`. A
 //! modified item renders as a remove/add pair — the diff idiom readers
 //! already know — and unchanged context rows carry the leading space of
-//! a diff context line. Members are indented under their block header.
-//! Files that would push the comment past GitHub's size limit are
-//! dropped with a visible note.
+//! a diff context line. Lines come from `layout`, the walk every text
+//! frontend shares, so the fence holds the source's own lines: braces,
+//! `impl` headers, and a `…` where a body was elided. Files that would
+//! push the comment past GitHub's size limit are dropped with a visible
+//! note.
 
 use std::io::{self, Write};
 
-use crate::core::{ChangeSet, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::core::{ChangeSet, FileChange, FileChangeKind};
+use crate::layout::Marker;
 use crate::render::{ReviewMeta, UNPARSEABLE_NOTE, empty_note, summarize};
 
 /// Lets a CI job find the comment it posted last time.
@@ -144,32 +147,43 @@ fn html_escape(text: &str) -> String {
 
 fn render_fence(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
     writeln!(out, "```diff")?;
-    let mut prev_was_composite = false;
-    for (i, block) in changeset.blocks.iter().enumerate() {
-        let composite = !block.members.is_empty();
-        if i > 0 && (composite || prev_was_composite) {
-            writeln!(out)?;
+    let rows = crate::layout::lines(changeset);
+    let mut i = 0;
+    while i < rows.len() {
+        let row = &rows[i];
+        match row.view {
+            // A modified item reads as a real hunk: base side first, then
+            // the head side, each line carrying its own marker.
+            Some(view) if row.lead && !row.before && view.status.is_changed() => {
+                let mut end = i;
+                while end < rows.len() && rows[end].view.is_some_and(|v| std::ptr::eq(v, view)) {
+                    end += 1;
+                }
+                for side in [true, false] {
+                    for line in rows[i..end].iter().filter(|line| line.before == side) {
+                        write_row(out, line)?;
+                    }
+                }
+                i = end;
+            }
+            _ => {
+                write_row(out, row)?;
+                i += 1;
+            }
         }
-        render_row(out, block, "")?;
-        for member in &block.members {
-            render_row(out, member, "  ")?;
-        }
-        prev_was_composite = composite;
     }
     writeln!(out, "```")
 }
 
 /// One row inside the fence: the diff marker column (`+`, `-`, or the
-/// context space), a space, the member indent, and the signature.
-fn render_row(out: &mut impl Write, view: &ItemView, indent: &str) -> io::Result<()> {
-    match &view.status {
-        ItemStatus::Added => writeln!(out, "+ {indent}{}", view.item.signature),
-        ItemStatus::Removed => writeln!(out, "- {indent}{}", view.item.signature),
-        ItemStatus::Modified { before } => {
-            writeln!(out, "- {indent}{}", before.signature)?;
-            writeln!(out, "+ {indent}{}", view.item.signature)
-        }
-        ItemStatus::Unchanged => writeln!(out, "  {indent}{}", view.item.signature),
+/// context space), a space, the indent, and the line as written.
+fn write_row(out: &mut impl Write, row: &crate::layout::Line<'_>) -> io::Result<()> {
+    let indent = " ".repeat(row.indent);
+    match row.marker {
+        Marker::Blank => writeln!(out),
+        Marker::Added | Marker::Modified => writeln!(out, "+ {indent}{}", row.text),
+        Marker::Removed | Marker::Before => writeln!(out, "- {indent}{}", row.text),
+        Marker::Unchanged => writeln!(out, "  {indent}{}", row.text),
     }
 }
 
@@ -179,9 +193,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::core::{Coverage, Tier};
+    use crate::core::{Coverage, ItemStatus, ItemView, Tier};
     use crate::git::{DiffMode, RefRange, Rev};
-    use crate::item::{Item, ItemId, Kind, Line};
+    use crate::item::{Item, ItemId, Kind, Line, Placement};
 
     fn item(name: &str, sig: &str) -> Item {
         Item {
@@ -191,9 +205,12 @@ mod tests {
                 name: name.into(),
             },
             signature: sig.into(),
+            shape: sig.into(),
             line: Line(1),
             parent: None,
             refs: Vec::new(),
+            placement: Placement::TopLevel,
+            footer: None,
         }
     }
 
@@ -265,20 +282,35 @@ mod tests {
         );
     }
 
+    /// A member the source writes inside its parent's braces.
+    fn member(status: ItemStatus, name: &str, signature: &str) -> ItemView {
+        let mut view = leaf(status, name, signature);
+        view.item.placement = Placement::Body;
+        view
+    }
+
+    /// A composite with the block its source writes.
+    fn composite(status: ItemStatus, header: &str, members: Vec<ItemView>) -> ItemView {
+        let mut view = leaf(status, header, header);
+        view.item.footer = Some("}".into());
+        view.members = members;
+        view
+    }
+
     #[test]
     fn leaf_changes_render_as_diff_lines() {
         let review = vec![changed(
             "a.go",
             vec![
-                leaf(ItemStatus::Added, "A", "func A()"),
+                leaf(ItemStatus::Added, "A", "func A() {}"),
                 leaf(
                     ItemStatus::Modified {
-                        before: item("B", "func B()"),
+                        before: Box::new(item("B", "func B() {}")),
                     },
                     "B",
-                    "func B(x int)",
+                    "func B(x int) {}",
                 ),
-                leaf(ItemStatus::Removed, "C", "func C()"),
+                leaf(ItemStatus::Removed, "C", "func C() {}"),
             ],
         )];
         assert_eq!(
@@ -292,25 +324,25 @@ mod tests {
                 "**`a.go`**\n",
                 "\n",
                 "```diff\n",
-                "+ func A()\n",
-                "- func B()\n",
-                "+ func B(x int)\n",
-                "- func C()\n",
+                "+   func A() {}\n",
+                "-   func B() {}\n",
+                "+   func B(x int) {}\n",
+                "-   func C() {}\n",
                 "```\n",
             )
         );
     }
 
     #[test]
-    fn composite_renders_with_context_rows() {
-        let block = ItemView {
-            status: ItemStatus::Unchanged,
-            item: item("Kind", "pub enum Kind"),
-            members: vec![
-                leaf(ItemStatus::Unchanged, "Kind::Function", "Kind::Function"),
-                leaf(ItemStatus::Added, "Kind::Field", "Kind::Field"),
+    fn composite_renders_with_its_braces_and_context_rows() {
+        let block = composite(
+            ItemStatus::Unchanged,
+            "pub enum Kind {",
+            vec![
+                member(ItemStatus::Unchanged, "Kind::Function", "Function,"),
+                member(ItemStatus::Added, "Kind::Field", "Field,"),
             ],
-        };
+        );
         let review = vec![changed(
             "item.rs",
             vec![leaf(ItemStatus::Added, "f", "fn f()"), block],
@@ -326,11 +358,12 @@ mod tests {
                 "**`item.rs`**\n",
                 "\n",
                 "```diff\n",
-                "+ fn f()\n",
+                "+   fn f()\n",
                 "\n",
-                "  pub enum Kind\n",
-                "    Kind::Function\n",
-                "+   Kind::Field\n",
+                "    pub enum Kind {\n",
+                "        Function,\n",
+                "+       Field,\n",
+                "    }\n",
                 "```\n",
             )
         );
@@ -338,18 +371,47 @@ mod tests {
 
     #[test]
     fn removed_composite_fences_its_members_as_removals() {
-        let block = ItemView {
-            status: ItemStatus::Removed,
-            item: item("Client", "type Client struct"),
-            members: vec![
-                leaf(ItemStatus::Removed, "Client.timeout", "Client.timeout int"),
-                leaf(
-                    ItemStatus::Removed,
-                    "Client.Close",
-                    "func (c Client) Close() error",
-                ),
+        let block = composite(
+            ItemStatus::Removed,
+            "type Client struct {",
+            vec![member(ItemStatus::Removed, "Client.timeout", "timeout int")],
+        );
+        let review = vec![changed("client.go", vec![block])];
+        assert_eq!(
+            render(&review),
+            concat!(
+                "<!-- absolem -->\n",
+                "### absolem — shape of the change\n",
+                "\n",
+                "`main...feat` · 1 file · +0 ~0 -2\n",
+                "\n",
+                "**`client.go`**\n",
+                "\n",
+                "```diff\n",
+                "-   type Client struct {\n",
+                "-       timeout int\n",
+                "-   }\n",
+                "```\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_method_written_outside_its_type_fences_at_the_top_level() {
+        let mut method = leaf(
+            ItemStatus::Removed,
+            "Client.Close",
+            "func (c Client) Close() error",
+        );
+        method.item.placement = Placement::TopLevel;
+        let block = composite(
+            ItemStatus::Removed,
+            "type Client struct {",
+            vec![
+                member(ItemStatus::Removed, "Client.timeout", "timeout int"),
+                method,
             ],
-        };
+        );
         let review = vec![changed("client.go", vec![block])];
         assert_eq!(
             render(&review),
@@ -362,8 +424,10 @@ mod tests {
                 "**`client.go`**\n",
                 "\n",
                 "```diff\n",
-                "- type Client struct\n",
-                "-   Client.timeout int\n",
+                "-   type Client struct {\n",
+                "-       timeout int\n",
+                "-   }\n",
+                "\n",
                 "-   func (c Client) Close() error\n",
                 "```\n",
             )
@@ -372,23 +436,25 @@ mod tests {
 
     #[test]
     fn fence_opening_on_a_composite_has_no_blank_line() {
-        let block = ItemView {
-            status: ItemStatus::Unchanged,
-            item: item("T", "type T struct"),
-            members: vec![leaf(ItemStatus::Added, "T.X", "X int")],
-        };
+        let block = composite(
+            ItemStatus::Unchanged,
+            "type T struct {",
+            vec![member(ItemStatus::Added, "T.X", "X int")],
+        );
         let review = vec![changed("t.go", vec![block])];
-        assert!(render(&review).contains("```diff\n  type T struct\n+   X int\n```\n"));
+        assert!(
+            render(&review).contains("```diff\n    type T struct {\n+       X int\n    }\n```\n")
+        );
     }
 
     #[test]
     fn deleted_file_fences_its_removed_items() {
         let review = vec![
-            changed("a.go", vec![leaf(ItemStatus::Added, "A", "func A()")]),
+            changed("a.go", vec![leaf(ItemStatus::Added, "A", "func A() {}")]),
             FileChange {
                 path: PathBuf::from("gone.go"),
                 kind: FileChangeKind::Deleted(ChangeSet {
-                    blocks: vec![leaf(ItemStatus::Removed, "G", "func G()")],
+                    blocks: vec![leaf(ItemStatus::Removed, "G", "func G() {}")],
                 }),
             },
             FileChange {
@@ -407,13 +473,13 @@ mod tests {
                 "**`a.go`**\n",
                 "\n",
                 "```diff\n",
-                "+ func A()\n",
+                "+   func A() {}\n",
                 "```\n",
                 "\n",
                 "**`gone.go`** — deleted\n",
                 "\n",
                 "```diff\n",
-                "- func G()\n",
+                "-   func G() {}\n",
                 "```\n",
                 "\n",
                 "**`empty.go`** — deleted\n",

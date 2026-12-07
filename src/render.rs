@@ -2,17 +2,21 @@
 //! `&mut impl Write` so tests render to a `Vec<u8>` and assert on the
 //! bytes, and so the composition root can point it at stdout or a pipe.
 //!
-//! Convention: `+` added, `-` removed, `~` modified (with the new
-//! signature on the same line and the old one indented beneath),
-//! no marker for unchanged context rows. Members are indented under
-//! their block header; a block with members is set off as its own
-//! paragraph. Files are separated by a blank line. The review is
-//! pre-filtered, so every `FileChange` handed in renders.
+//! The lines and their indentation come from `layout`, the walk every
+//! text frontend shares: each one is a source line as written, so what a
+//! reader sees here is what the file says. Convention: `+` added, `-`
+//! removed, `~` modified (with the base side on the line beneath), no
+//! marker for unchanged context rows. A line that is structure rather
+//! than a declaration — a brace, a `…` — carries context, or the block's
+//! marker when the whole block appeared or vanished. Files are separated
+//! by a blank line. The review is pre-filtered, so every `FileChange`
+//! handed in renders.
 
 use std::io::{self, Write};
 
 use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Tier};
 use crate::git::RefRange;
+use crate::layout::Marker;
 
 /// What the text frontends say when a producer could not parse a changed
 /// file. A parse failure is neither a change nor an untouched surface.
@@ -130,37 +134,19 @@ pub(crate) fn summarize(review: &[FileChange]) -> String {
 }
 
 fn render_blocks(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
-    let mut prev_was_composite = false;
-    for block in &changeset.blocks {
-        let composite = !block.members.is_empty();
-        // Composites are paragraphs: air above and below, so a run of
-        // leaf rows stays tight but a struct/enum block stands apart.
-        if composite || prev_was_composite {
-            writeln!(out)?;
+    for line in crate::layout::lines(changeset) {
+        let pad = " ".repeat(line.indent);
+        match line.marker {
+            Marker::Blank => writeln!(out)?,
+            Marker::Added => writeln!(out, "{pad}+ {}", line.text)?,
+            Marker::Removed => writeln!(out, "{pad}- {}", line.text)?,
+            Marker::Modified => writeln!(out, "{pad}~ {}", line.text)?,
+            Marker::Unchanged => writeln!(out, "{pad}  {}", line.text)?,
+            Marker::Before if line.lead => writeln!(out, "{pad}    was: {}", line.text)?,
+            Marker::Before => writeln!(out, "{pad}        {}", line.text)?,
         }
-        render_row(out, block, 2)?;
-        for member in &block.members {
-            render_row(out, member, 6)?;
-        }
-        prev_was_composite = composite;
     }
     Ok(())
-}
-
-/// One item row at the given indent: a status marker (or none, for
-/// context rows) and the signature, with a modified row's old signature
-/// beneath.
-fn render_row(out: &mut impl Write, view: &ItemView, indent: usize) -> io::Result<()> {
-    let pad = " ".repeat(indent);
-    match &view.status {
-        ItemStatus::Added => writeln!(out, "{pad}+ {}", view.item.signature),
-        ItemStatus::Removed => writeln!(out, "{pad}- {}", view.item.signature),
-        ItemStatus::Modified { before } => {
-            writeln!(out, "{pad}~ {}", view.item.signature)?;
-            writeln!(out, "{pad}    was: {}", before.signature)
-        }
-        ItemStatus::Unchanged => writeln!(out, "{pad}  {}", view.item.signature),
-    }
 }
 
 #[cfg(test)]
@@ -169,7 +155,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::item::{Item, ItemId, Kind, Line};
+    use crate::item::{Item, ItemId, Kind, Line, Placement};
 
     fn item(name: &str, kind: Kind, sig: &str) -> Item {
         Item {
@@ -179,9 +165,12 @@ mod tests {
                 name: name.into(),
             },
             signature: sig.into(),
+            shape: sig.into(),
             line: Line(1),
             parent: None,
             refs: Vec::new(),
+            placement: Placement::TopLevel,
+            footer: None,
         }
     }
 
@@ -269,7 +258,7 @@ mod tests {
                 added("A", "func A()"),
                 leaf(
                     ItemStatus::Modified {
-                        before: item("B", Kind::Function, "func B()"),
+                        before: Box::new(item("B", Kind::Function, "func B()")),
                     },
                     "B",
                     Kind::Function,
@@ -291,32 +280,27 @@ mod tests {
     }
 
     #[test]
-    fn composite_renders_whole_as_a_paragraph() {
-        let members = vec![
-            leaf(
-                ItemStatus::Unchanged,
-                "Kind::Function",
-                Kind::Variant,
-                "Kind::Function",
-            ),
-            leaf(
-                ItemStatus::Added,
-                "Kind::Field",
-                Kind::Variant,
-                "Kind::Field",
-            ),
-            leaf(
-                ItemStatus::Removed,
-                "Kind::Gone",
-                Kind::Variant,
-                "Kind::Gone",
-            ),
-        ];
-        let block = ItemView {
+    fn a_composite_renders_whole_with_the_braces_the_source_writes() {
+        let mut field = leaf(ItemStatus::Added, "Kind::Field", Kind::Variant, "Field,");
+        field.item.placement = crate::item::Placement::Body;
+        let mut block = ItemView {
             status: ItemStatus::Unchanged,
-            item: item("Kind", Kind::Enum, "pub enum Kind"),
-            members,
+            item: item("Kind", Kind::Enum, "pub enum Kind {"),
+            members: vec![
+                {
+                    let mut context = leaf(
+                        ItemStatus::Unchanged,
+                        "Kind::Function",
+                        Kind::Variant,
+                        "Function,",
+                    );
+                    context.item.placement = crate::item::Placement::Body;
+                    context
+                },
+                field,
+            ],
         };
+        block.item.footer = Some("}".into());
         let review = vec![changed(
             "item.rs",
             vec![added("f", "fn f()"), block, added("g", "fn g()")],
@@ -327,10 +311,10 @@ mod tests {
                 "item.rs\n",
                 "  + fn f()\n",
                 "\n",
-                "    pub enum Kind\n",
-                "        Kind::Function\n",
-                "      + Kind::Field\n",
-                "      - Kind::Gone\n",
+                "    pub enum Kind {\n",
+                "        Function,\n",
+                "      + Field,\n",
+                "    }\n",
                 "\n",
                 "  + fn g()\n",
             )

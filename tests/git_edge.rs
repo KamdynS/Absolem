@@ -139,14 +139,14 @@ fn three_dot_reads_base_at_the_merge_base() {
     // Merge-base semantics: only the branch's own change appears; the
     // C that landed on main after the branch point is not attributed.
     let out = repo.absolem(&["main", "--plain"]);
-    assert_eq!(out, "f.go\n  + func B()\n");
+    assert_eq!(out, "f.go\n  + func B() {}\n");
 }
 
 #[test]
 fn two_dot_diffs_the_tips_directly() {
     let repo = diverged_repo();
     let out = repo.absolem(&["main..", "--plain"]);
-    assert_eq!(out, "f.go\n  + func B()\n  - func C()\n");
+    assert_eq!(out, "f.go\n  + func B() {}\n  - func C() {}\n");
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn worktree_review_sees_dirty_and_untracked_files() {
     let out = repo.absolem(&["main", "--worktree", "--plain"]);
     assert_eq!(
         out,
-        "f.go\n  ~ func A(x int)\n      was: func A()\n\nnew.go\n  + func New()\n"
+        "f.go\n  ~ func A(x int) {}\n      was: func A() {}\n\nnew.go\n  + func New() {}\n"
     );
 }
 
@@ -177,7 +177,7 @@ fn worktree_review_reads_a_non_utf8_file_lossily() {
     )
     .unwrap();
     let out = repo.absolem(&["main", "--worktree", "--plain"]);
-    assert_eq!(out, "weird.go\n  + func B()\n");
+    assert_eq!(out, "weird.go\n  + func B() {}\n");
 }
 
 #[test]
@@ -199,7 +199,10 @@ fn rename_with_a_signature_change_reviews_under_the_new_path() {
     );
     repo.commit("rename and tweak");
     let out = repo.absolem(&["main", "--plain"]);
-    assert_eq!(out, "new.go\n  ~ func A(x int)\n      was: func A()\n");
+    assert_eq!(
+        out,
+        "new.go\n  ~ func A(x int) {}\n      was: func A() {}\n"
+    );
 }
 
 #[test]
@@ -216,7 +219,7 @@ fn runs_identically_from_a_subdirectory() {
     assert_eq!(from_root, from_subdir);
     assert_eq!(
         from_root,
-        "src/lib.rs\n  ~ pub fn a(x: u8)\n      was: pub fn a()\n"
+        "src/lib.rs\n  ~ pub fn a(x: u8) {}\n      was: pub fn a() {}\n"
     );
 }
 
@@ -247,7 +250,7 @@ fn defaults_to_local_main_when_there_is_no_remote() {
     repo.commit("feature");
     // No range argument and no origin: the base falls back to local main.
     let out = repo.absolem(&["--plain"]);
-    assert_eq!(out, "f.go\n  + func B()\n");
+    assert_eq!(out, "f.go\n  + func B() {}\n");
 }
 
 #[test]
@@ -264,7 +267,7 @@ fn defaults_to_the_branch_origin_head_points_at() {
     ]);
     let doc: serde_json::Value = serde_json::from_str(&repo.absolem(&["--json"])).unwrap();
     assert_eq!(doc["range"]["base"], "origin/develop");
-    assert_eq!(repo.absolem(&["--plain"]), "f.go\n  + func B()\n");
+    assert_eq!(repo.absolem(&["--plain"]), "f.go\n  + func B() {}\n");
 }
 
 #[test]
@@ -292,7 +295,7 @@ fn plain_is_the_default_when_stdout_is_piped() {
     repo.commit("feature");
     // No --plain: a piped stdout must never start the interactive view.
     let out = repo.absolem(&["main"]);
-    assert_eq!(out, "f.go\n  + func B()\n");
+    assert_eq!(out, "f.go\n  + func B() {}\n");
 }
 
 #[test]
@@ -318,15 +321,16 @@ fn a_removed_type_lists_the_members_it_took() {
         repo.absolem(&["main", "--plain"]),
         concat!(
             "client.go\n",
+            "  - type Client struct {\n",
+            "      - timeout int\n",
+            "  - }\n",
             "\n",
-            "  - type Client struct\n",
-            "      - Client.timeout int\n",
-            "      - func (c Client) Close() error\n",
+            "  - func (c Client) Close() error { return nil }\n",
             "\n",
             "DELETED old.go\n",
-            "\n",
-            "  - type Legacy struct\n",
-            "      - Legacy.Name string\n",
+            "  - type Legacy struct {\n",
+            "      - Name string\n",
+            "  - }\n",
         )
     );
     let doc: serde_json::Value = serde_json::from_str(&repo.absolem(&["main", "--json"])).unwrap();
