@@ -1524,6 +1524,34 @@ mod tests {
     }
 
     #[test]
+    fn removed_composite_indents_its_members_under_the_removal_row() {
+        let block = ItemView {
+            status: ItemStatus::Removed,
+            item: item("Client", "type Client struct"),
+            members: vec![
+                removed(item("Client.timeout", "Client.timeout int")),
+                removed(item("Client.Close", "func (c Client) Close() error")),
+            ],
+        };
+        let rendered = render(&[changed("client.go", vec![block])]);
+        let lines: Vec<String> = rendered.lines.iter().map(text).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "client.go",
+                "",
+                "  - type Client struct",
+                "      - Client.timeout int",
+                "      - func (c Client) Close() error",
+            ]
+        );
+        // Every row is a stop; only the surviving file header can be
+        // jumped to, so removed rows have nowhere to go.
+        assert_eq!(rendered.stops, vec![0, 2, 3, 4]);
+        assert!(rendered.jumps[1..].iter().all(Option::is_none));
+    }
+
+    #[test]
     fn stops_are_headers_and_change_rows_only() {
         let rendered = render(&[changed(
             "a.go",

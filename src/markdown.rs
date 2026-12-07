@@ -337,6 +337,40 @@ mod tests {
     }
 
     #[test]
+    fn removed_composite_fences_its_members_as_removals() {
+        let block = ItemView {
+            status: ItemStatus::Removed,
+            item: item("Client", "type Client struct"),
+            members: vec![
+                leaf(ItemStatus::Removed, "Client.timeout", "Client.timeout int"),
+                leaf(
+                    ItemStatus::Removed,
+                    "Client.Close",
+                    "func (c Client) Close() error",
+                ),
+            ],
+        };
+        let review = vec![changed("client.go", vec![block])];
+        assert_eq!(
+            render(&review),
+            concat!(
+                "<!-- absolem -->\n",
+                "### absolem — shape of the change\n",
+                "\n",
+                "`main...feat` · 1 file · +0 ~0 -3\n",
+                "\n",
+                "**`client.go`**\n",
+                "\n",
+                "```diff\n",
+                "- type Client struct\n",
+                "-   Client.timeout int\n",
+                "-   func (c Client) Close() error\n",
+                "```\n",
+            )
+        );
+    }
+
+    #[test]
     fn fence_opening_on_a_composite_has_no_blank_line() {
         let block = ItemView {
             status: ItemStatus::Unchanged,
