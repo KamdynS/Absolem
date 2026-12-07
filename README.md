@@ -107,6 +107,7 @@ absolem --pr 42 origin/release/x  # ...against an explicit base
 absolem --plain            # plain text (also the default when piped)
 absolem --json             # schema-versioned JSON for machine consumers
 absolem --markdown         # forge-flavored markdown for a CI comment
+absolem --no-tests         # leave test code out of the review
 ```
 
 A bare base and `...` compare against the merge base — what GitHub and
@@ -134,6 +135,15 @@ never looked at.
 
 `--json` is documented field by field, with its compatibility promise,
 in [`docs/JSON.md`](docs/JSON.md).
+
+`--no-tests` leaves test code out of the listing: Go `_test.go` files and
+`Test…`, `Benchmark…`, `Fuzz…`, and `Example…` functions, Rust files under
+a `tests/` directory and items in a `#[cfg(test)]` module or carrying
+`#[test]`, `#[tokio::test]`, or `#[rstest]`. A file that is test code
+entirely disappears rather than hanging in the review as an empty block,
+and when every changed file was test-only the review says so instead of
+claiming the surface is untouched. Without the flag nothing changes: the
+tests are part of the surface, as they always were.
 
 ### The TUI
 

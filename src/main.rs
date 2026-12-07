@@ -26,7 +26,7 @@ use clap::Parser;
 use crate::core::{Coverage, FileChange, FileChangeKind, TypeIndex, diff};
 use crate::git::{ChangeStatus, ChangedFile, DiffMode, GitError, GitRepo, RealGit, RefRange, Rev};
 use crate::item::Line;
-use crate::producer::{Producer, ProducerError, Registry};
+use crate::producer::{ExtractOptions, Extraction, Producer, ProducerError, Registry};
 use crate::resolve::Semantic;
 use crate::surface::Surface;
 use crate::tui::EditorLauncher;
@@ -123,6 +123,11 @@ struct Cli {
     /// (`absolem --pr 42 release/x`).
     #[arg(long, conflicts_with = "worktree")]
     pr: Option<u32>,
+
+    /// Leave test code out of the review: Go `_test.go` files and test
+    /// functions, Rust `tests/` directories and `#[cfg(test)]` items.
+    #[arg(long)]
+    no_tests: bool,
 
     #[command(flatten)]
     output: OutputFlags,
@@ -227,8 +232,18 @@ fn run(cli: &Cli) -> Result<()> {
             _ => None,
         })
         .collect();
-    let (mut review, unparseable) =
-        build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
+    let options = ExtractOptions {
+        include_tests: !cli.no_tests,
+    };
+    let built = build_review(
+        &git,
+        &mut registry,
+        &base_rev,
+        &range.head,
+        &source_files,
+        options,
+    )?;
+    let mut review = built.changes;
 
     // Only the JSON frontend reports resolution against the review, so
     // only it asks here — against the review it will print, not the whole
@@ -242,9 +257,10 @@ fn run(cli: &Cli) -> Result<()> {
         Semantic::unasked()
     };
     let coverage = Coverage {
-        analyzed: source_files.len() - unparseable,
+        analyzed: source_files.len() - built.unparseable,
         skipped,
-        unparseable,
+        unparseable: built.unparseable,
+        tests: built.tests,
     };
     if let Some(note) = semantic.note() {
         let _ = writeln!(std::io::stderr(), "absolem: {note}");
@@ -282,7 +298,7 @@ fn run(cli: &Cli) -> Result<()> {
             let head = range.head.clone();
             let reviewed = review.clone();
             std::thread::spawn(move || {
-                let _ = nav_tx.send(build_navigation(&nav_git, &head, &reviewed));
+                let _ = nav_tx.send(build_navigation(&nav_git, &head, &reviewed, options));
             });
             tui::run(&review, &meta, nav_rx, &RealEditor::from_env(repo_root))
                 .context("interactive view failed")?;
@@ -410,48 +426,65 @@ fn resolvable(path: &Path) -> bool {
 /// whose API shape did not move are dropped here, so every `FileChange`
 /// that survives is worth rendering. Returns the review and how many
 /// files a producer could not parse.
+/// What one review pass found: the changed files whose surface moved,
+/// and the changed files it could not account for — the ones a producer
+/// could not parse, and the test-only ones `--no-tests` left out.
+struct BuiltReview {
+    changes: Vec<FileChange>,
+    unparseable: usize,
+    tests: usize,
+}
+
 fn build_review(
     git: &impl GitRepo,
     registry: &mut Registry,
     base_rev: &Rev,
     head_rev: &Rev,
     files: &[ChangedFile],
-) -> Result<(Vec<FileChange>, usize)> {
-    let mut review = Vec::new();
+    options: ExtractOptions,
+) -> Result<BuiltReview> {
+    let mut changes = Vec::new();
     let mut unparseable = 0;
+    let mut tests = 0;
     for file in files {
         let Some(producer) = registry.for_path(&file.path) else {
             continue;
         };
         let base = match &file.status {
-            ChangeStatus::Added => Extracted::Parsed(Surface::new()),
+            ChangeStatus::Added => Extracted::Parsed(Extraction::missing()),
             // A renamed file's base content lives at its old path, but
             // is extracted under the new one so item identities line up
             // and a rename-plus-tweak diffs as the tweak.
             ChangeStatus::Renamed { from } => {
-                surface_at(git, producer, base_rev, from, &file.path)?
+                surface_at(git, producer, base_rev, from, &file.path, options)?
             }
             ChangeStatus::Modified | ChangeStatus::Deleted => {
-                surface_at(git, producer, base_rev, &file.path, &file.path)?
+                surface_at(git, producer, base_rev, &file.path, &file.path, options)?
             }
         };
         // A deleted file diffs against nothing, so every item it held
         // shows as removed — the mirror of an added file.
         let deleted = file.status == ChangeStatus::Deleted;
         let head = if deleted {
-            Extracted::Parsed(Surface::new())
+            Extracted::Parsed(Extraction::missing())
         } else {
-            surface_at(git, producer, head_rev, &file.path, &file.path)?
+            surface_at(git, producer, head_rev, &file.path, &file.path, options)?
         };
         let (Extracted::Parsed(base), Extracted::Parsed(head)) = (base, head) else {
             unparseable += 1;
-            review.push(FileChange {
+            changes.push(FileChange {
                 path: file.path.clone(),
                 kind: FileChangeKind::Unparseable,
             });
             continue;
         };
-        let changeset = diff(&base, &head);
+        let changeset = diff(&base.surface, &head.surface);
+        // A file whose whole change was test code leaves the review
+        // rather than appearing as an empty block.
+        if changeset.is_empty() && (base.tests_excluded || head.tests_excluded) {
+            tests += 1;
+            continue;
+        }
         let kind = if deleted {
             FileChangeKind::Deleted(changeset)
         } else if changeset.is_empty() {
@@ -459,12 +492,16 @@ fn build_review(
         } else {
             FileChangeKind::Changed(changeset)
         };
-        review.push(FileChange {
+        changes.push(FileChange {
             path: file.path.clone(),
             kind,
         });
     }
-    Ok((review, unparseable))
+    Ok(BuiltReview {
+        changes,
+        unparseable,
+        tests,
+    })
 }
 
 /// Extracts every supported file at `head` into the surfaces the TUI's
@@ -472,7 +509,7 @@ fn build_review(
 /// listed or read indexes nothing, and one unparseable file is skipped
 /// rather than failing the index — it only powers an optional
 /// affordance, not the review itself.
-fn head_surfaces(git: &impl GitRepo, head: &Rev) -> Vec<Surface> {
+fn head_surfaces(git: &impl GitRepo, head: &Rev, options: ExtractOptions) -> Vec<Surface> {
     let Ok(mut registry) = Registry::with_defaults() else {
         return Vec::new();
     };
@@ -487,9 +524,9 @@ fn head_surfaces(git: &impl GitRepo, head: &Rev) -> Vec<Surface> {
     for (path, source) in supported.iter().zip(sources) {
         if let Some(source) = source
             && let Some(producer) = registry.for_path(path)
-            && let Ok(surface) = producer.extract(path, &source)
+            && let Ok(extraction) = producer.extract(path, &source, options)
         {
-            surfaces.push(surface);
+            surfaces.push(extraction.surface);
         }
     }
     surfaces
@@ -501,8 +538,13 @@ fn head_surfaces(git: &impl GitRepo, head: &Rev) -> Vec<Surface> {
 /// definitions, so a row's `Tab` and the index's inverse agree on where an
 /// edge points. A server that cannot open leaves both the name tier the
 /// TUI had before and every row marked as a guess.
-fn build_navigation(git: &impl GitRepo, head: &Rev, review: &[FileChange]) -> tui::Navigation {
-    let mut surfaces = head_surfaces(git, head);
+fn build_navigation(
+    git: &impl GitRepo,
+    head: &Rev,
+    review: &[FileChange],
+    options: ExtractOptions,
+) -> tui::Navigation {
+    let mut surfaces = head_surfaces(git, head, options);
     let edges = gopls::Gopls::open(git, head).map_or_else(
         |_| resolve::Edges::new(),
         |mut resolver| resolve::resolve_edges(&mut resolver, &mut surfaces, resolvable),
@@ -517,7 +559,7 @@ fn build_navigation(git: &impl GitRepo, head: &Rev, review: &[FileChange]) -> tu
 /// producer that could not parse it. A parse failure is a finding for the
 /// review, not a reason to abort the run.
 enum Extracted {
-    Parsed(Surface),
+    Parsed(Extraction),
     Unparseable,
 }
 
@@ -531,12 +573,13 @@ fn surface_at(
     rev: &Rev,
     read_path: &Path,
     identity_path: &Path,
+    options: ExtractOptions,
 ) -> Result<Extracted> {
     let source = git
         .read_at(rev, read_path)
         .with_context(|| format!("failed to read {}@{rev}", read_path.display()))?;
-    match producer.extract(identity_path, &source) {
-        Ok(surface) => Ok(Extracted::Parsed(surface)),
+    match producer.extract(identity_path, &source, options) {
+        Ok(extraction) => Ok(Extracted::Parsed(extraction)),
         Err(ProducerError::Parse) => Ok(Extracted::Unparseable),
         Err(e) => Err(anyhow!(e))
             .with_context(|| format!("failed to parse {}@{rev}", read_path.display())),
@@ -703,24 +746,36 @@ mod tests {
         }
     }
 
+    fn no_tests() -> ExtractOptions {
+        ExtractOptions {
+            include_tests: false,
+        }
+    }
+
     fn render_all(git: &FakeGit) -> String {
+        render_all_with(git, ExtractOptions::all())
+    }
+
+    fn render_all_with(git: &FakeGit, options: ExtractOptions) -> String {
         let mut registry = Registry::with_defaults().unwrap();
         let (files, skipped) = split_supported(&registry, git.files.clone());
-        let (review, unparseable) = build_review(
+        let built = build_review(
             git,
             &mut registry,
             &Rev::Ref("origin/main".into()),
             &Rev::Ref("HEAD".into()),
             &files,
+            options,
         )
         .unwrap();
         let coverage = Coverage {
-            analyzed: files.len() - unparseable,
+            analyzed: files.len() - built.unparseable,
             skipped,
-            unparseable,
+            unparseable: built.unparseable,
+            tests: built.tests,
         };
         let mut buf: Vec<u8> = Vec::new();
-        render::render_review(&mut buf, &review, coverage).unwrap();
+        render::render_review(&mut buf, &built.changes, coverage).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -1191,6 +1246,107 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(render_all(&git), "b.go\n  + func B() {}\n");
+    }
+
+    #[test]
+    fn without_tests_an_added_test_file_leaves_the_review_empty() {
+        let git = FakeGit {
+            files: vec![ChangedFile {
+                path: PathBuf::from("client_test.go"),
+                status: ChangeStatus::Added,
+            }],
+            contents: HashMap::from([(
+                "HEAD:client_test.go".into(),
+                "package x\nfunc TestClient(t *testing.T) {}\n".into(),
+            )]),
+            ..Default::default()
+        };
+        // The flag alone decides: the same file is an ordinary addition
+        // without it.
+        assert_eq!(
+            render_all(&git),
+            "client_test.go\n  + func TestClient(t *testing.T) {}\n"
+        );
+        assert_eq!(
+            render_all_with(&git, no_tests()),
+            "Only test code changed — 1 file left out of the review (--no-tests).\n"
+        );
+    }
+
+    #[test]
+    fn without_tests_a_mixed_file_whose_change_is_all_tests_is_left_out() {
+        let mut contents = HashMap::new();
+        contents.insert(
+            "origin/main:f.go".into(),
+            "package x\nfunc F() {}\nfunc TestF(t *testing.T) {}\n".into(),
+        );
+        contents.insert(
+            "HEAD:f.go".into(),
+            "package x\nfunc F() {}\nfunc TestF(t *testing.T) {}\nfunc TestG(t *testing.T) {}\n"
+                .into(),
+        );
+        let git = FakeGit {
+            files: vec![ChangedFile {
+                path: PathBuf::from("f.go"),
+                status: ChangeStatus::Modified,
+            }],
+            contents,
+            ..Default::default()
+        };
+        assert_eq!(
+            render_all_with(&git, no_tests()),
+            "Only test code changed — 1 file left out of the review (--no-tests).\n"
+        );
+    }
+
+    #[test]
+    fn without_tests_shows_a_mixed_file_whose_real_surface_moved() {
+        let mut contents = HashMap::new();
+        contents.insert(
+            "origin/main:lib.rs".into(),
+            "pub fn connect() {}\n\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n".into(),
+        );
+        contents.insert(
+            "HEAD:lib.rs".into(),
+            "pub fn connect() {}\npub fn added() {}\n\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n".into(),
+        );
+        let git = FakeGit {
+            files: vec![ChangedFile {
+                path: PathBuf::from("lib.rs"),
+                status: ChangeStatus::Modified,
+            }],
+            contents,
+            ..Default::default()
+        };
+        assert_eq!(
+            render_all_with(&git, no_tests()),
+            "lib.rs\n  + pub fn added() {}\n"
+        );
+    }
+
+    #[test]
+    fn without_tests_keeps_real_files_beside_test_files() {
+        let mut contents = HashMap::new();
+        contents.insert("HEAD:a.go".into(), "package x\nfunc A() {}\n".into());
+        contents.insert(
+            "HEAD:b_test.go".into(),
+            "package x\nfunc TestB(t *testing.T) {}\n".into(),
+        );
+        let git = FakeGit {
+            files: vec![
+                ChangedFile {
+                    path: PathBuf::from("a.go"),
+                    status: ChangeStatus::Added,
+                },
+                ChangedFile {
+                    path: PathBuf::from("b_test.go"),
+                    status: ChangeStatus::Added,
+                },
+            ],
+            contents,
+            ..Default::default()
+        };
+        assert_eq!(render_all_with(&git, no_tests()), "a.go\n  + func A() {}\n");
     }
 
     #[test]

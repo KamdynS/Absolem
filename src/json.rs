@@ -41,6 +41,13 @@ pub(crate) fn render_json(
         "unparseable": unparseable,
         "files": files,
     });
+    // Present only when `--no-tests` left test-only files out, so a run
+    // without the flag writes what it wrote before this existed.
+    if meta.coverage.tests > 0
+        && let Some(map) = doc.as_object_mut()
+    {
+        map.insert("tests_excluded".to_owned(), json!(meta.coverage.tests));
+    }
     // Present only when resolution was attempted and a server answered:
     // a run with no language server writes what it wrote before this
     // existed, and `tier` alone says which fidelity it achieved.
@@ -193,6 +200,7 @@ mod tests {
             analyzed: review.len(),
             skipped: 0,
             unparseable: 0,
+            tests: 0,
         };
         render_with(review, &head, coverage)
     }
@@ -217,17 +225,38 @@ mod tests {
     }
 
     #[test]
+    fn test_only_files_are_counted_only_when_the_flag_was_on() {
+        let head = range(Rev::Ref("HEAD".into()), DiffMode::MergeBase);
+        let coverage = Coverage {
+            analyzed: 2,
+            skipped: 0,
+            unparseable: 0,
+            tests: 2,
+        };
+        let mut expected = document(2, &json!([]));
+        expected
+            .as_object_mut()
+            .unwrap()
+            .insert("tests_excluded".to_owned(), json!(2));
+        assert_eq!(render_with(&[], &head, coverage), expected);
+        // A run without the flag writes no such key at all.
+        assert_eq!(render(&[]), document(0, &json!([])));
+    }
+
+    #[test]
     fn coverage_tells_nothing_analyzed_from_untouched() {
         let head = range(Rev::Ref("HEAD".into()), DiffMode::MergeBase);
         let nothing_analyzed = Coverage {
             analyzed: 0,
             skipped: 4,
             unparseable: 0,
+            tests: 0,
         };
         let untouched = Coverage {
             analyzed: 2,
             skipped: 4,
             unparseable: 0,
+            tests: 0,
         };
         let doc = render_with(&[], &head, nothing_analyzed);
         assert_eq!((&doc["analyzed"], &doc["skipped"]), (&json!(0), &json!(4)));
@@ -390,6 +419,7 @@ mod tests {
                 analyzed: 1,
                 skipped: 0,
                 unparseable: 0,
+                tests: 0,
             },
         };
         let mut buf = Vec::new();
@@ -481,6 +511,7 @@ mod tests {
             analyzed: 0,
             skipped: 0,
             unparseable: 1,
+            tests: 0,
         };
         let review = vec![FileChange {
             path: PathBuf::from("broken.go"),

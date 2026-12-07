@@ -74,6 +74,8 @@ pub(crate) fn render_review(
 /// supported file changed, or some did and their API shape held still.
 /// A parse failure is an entry of its own, so an empty review rarely
 /// carries one; say so rather than vouching for a surface it never read.
+/// Test-only files are not a surface that held still, so when `--no-tests`
+/// left the whole change out, say that instead.
 pub(crate) fn empty_note(coverage: Coverage) -> String {
     if coverage.unparseable > 0 {
         let plural = if coverage.unparseable == 1 {
@@ -86,16 +88,32 @@ pub(crate) fn empty_note(coverage: Coverage) -> String {
             coverage.unparseable
         );
     }
+    if coverage.tests > 0 {
+        let plural = if coverage.tests == 1 { "file" } else { "files" };
+        if coverage.tests == coverage.analyzed {
+            return format!(
+                "Only test code changed — {} {plural} left out of the review (--no-tests).",
+                coverage.tests
+            );
+        }
+        return format!(
+            "No structural changes — the API surface is untouched (test code in {} {plural} \
+             left out by --no-tests).",
+            coverage.tests
+        );
+    }
     match coverage {
         Coverage {
             analyzed: 0,
             skipped: 0,
             unparseable: 0,
+            ..
         } => "No Go or Rust files changed.".to_owned(),
         Coverage {
             analyzed: 0,
             skipped,
             unparseable: 0,
+            ..
         } => {
             let plural = if skipped == 1 { "file" } else { "files" };
             format!("No Go or Rust files changed ({skipped} other {plural} skipped).")
@@ -221,6 +239,7 @@ mod tests {
                 analyzed: review.len().max(1),
                 skipped: 0,
                 unparseable: 0,
+                tests: 0,
             },
         )
     }
@@ -245,6 +264,7 @@ mod tests {
             analyzed: 0,
             skipped,
             unparseable: 0,
+            tests: 0,
         };
         assert_eq!(
             render_covering(&[], only_skipped(3)),
@@ -257,6 +277,30 @@ mod tests {
         assert_eq!(
             render_covering(&[], only_skipped(0)),
             "No Go or Rust files changed.\n"
+        );
+    }
+
+    #[test]
+    fn empty_review_says_when_the_change_was_only_tests() {
+        let only_tests = Coverage {
+            analyzed: 2,
+            skipped: 0,
+            unparseable: 0,
+            tests: 2,
+        };
+        assert_eq!(
+            render_covering(&[], only_tests),
+            "Only test code changed — 2 files left out of the review (--no-tests).\n"
+        );
+        // A real file also changed and its surface held still.
+        let mixed = Coverage {
+            tests: 1,
+            ..only_tests
+        };
+        assert_eq!(
+            render_covering(&[], mixed),
+            "No structural changes — the API surface is untouched (test code in 1 file left \
+             out by --no-tests).\n"
         );
     }
 

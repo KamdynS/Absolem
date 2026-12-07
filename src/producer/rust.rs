@@ -33,8 +33,8 @@ use tree_sitter::{Node, Parser};
 
 use crate::item::{Block, Item, ItemId, Kind, Line, Placement, TypeRef};
 use crate::producer::{
-    Declaration, Producer, ProducerError, closing_line, declaration, parse_clean, position, shape,
-    spans_lines,
+    Declaration, ExtractOptions, Extraction, Producer, ProducerError, closing_line, declaration,
+    parse_clean, position, shape, spans_lines,
 };
 use crate::surface::Surface;
 
@@ -147,20 +147,56 @@ impl RustProducer {
 }
 
 impl Producer for RustProducer {
-    fn extract(&mut self, path: &Path, source: &str) -> Result<Surface, ProducerError> {
+    fn extract(
+        &mut self,
+        path: &Path,
+        source: &str,
+        options: ExtractOptions,
+    ) -> Result<Extraction, ProducerError> {
+        // Cargo's integration tests live under a `tests/` directory: every
+        // file there is test code whole, so there is nothing to parse.
+        if !options.include_tests && in_tests_dir(path) {
+            return Ok(Extraction::tests_only());
+        }
         let tree = parse_clean(&mut self.parser, source)?;
         let root = tree.root_node();
         let mut surface = Surface::new();
+        let mut tests_excluded = false;
         let scope = Scope::top();
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
-            extract_into(child, source, path, &scope, &mut surface);
+            extract_into(
+                child,
+                source,
+                path,
+                &scope,
+                options,
+                &mut tests_excluded,
+                &mut surface,
+            );
         }
-        Ok(surface)
+        Ok(Extraction {
+            surface,
+            tests_excluded,
+        })
     }
 }
 
-fn extract_into(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &mut Surface) {
+fn extract_into(
+    node: Node<'_>,
+    source: &str,
+    path: &Path,
+    scope: &Scope,
+    options: ExtractOptions,
+    tests_excluded: &mut bool,
+    out: &mut Surface,
+) {
+    // Test code leaves the surface whole: a `#[cfg(test)]` module takes
+    // the items nested in it along, since the walk never descends.
+    if !options.include_tests && is_test_item(node, source) {
+        *tests_excluded = true;
+        return;
+    }
     // Node kinds are strings defined by the vendored grammar; the
     // tree-sitter bindings generate no Rust enum for them, so string
     // matching is the supported dispatch form.
@@ -197,7 +233,7 @@ fn extract_into(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &
             value_cut(node),
             out,
         ),
-        "mod_item" => extract_module(node, source, path, scope, out),
+        "mod_item" => extract_module(node, source, path, scope, options, tests_excluded, out),
         "impl_item" => extract_impl(node, source, path, scope, out),
         // Skipped: attributes, `use`, a `mod foo;` that names another
         // file, `extern` blocks, unions, and macros. None contribute API
@@ -210,7 +246,15 @@ fn extract_into(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &
 /// are the items written inside them, named by the module path. A
 /// `mod foo;` names another file — its contents are that file's items —
 /// so the declaration itself contributes nothing here.
-fn extract_module(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &mut Surface) {
+fn extract_module(
+    node: Node<'_>,
+    source: &str,
+    path: &Path,
+    scope: &Scope,
+    options: ExtractOptions,
+    tests_excluded: &mut bool,
+    out: &mut Surface,
+) {
     let Some(body) = node.child_by_field_name("body") else {
         return;
     };
@@ -231,8 +275,72 @@ fn extract_module(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out:
     let inner = scope.module(name);
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
-        extract_into(child, source, path, &inner, out);
+        extract_into(child, source, path, &inner, options, tests_excluded, out);
     }
+}
+
+/// Whether the file lives under a `tests/` directory — Cargo's home for
+/// integration tests, where every file is test code whole.
+fn in_tests_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == std::ffi::OsStr::new("tests"))
+}
+
+/// Whether an item is test code extraction leaves out: it carries
+/// `#[test]`, `#[tokio::test]`, `#[rstest]`, or `#[cfg(test)]`.
+fn is_test_item(node: Node<'_>, source: &str) -> bool {
+    matches!(
+        node.kind(),
+        "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "type_item"
+            | "const_item"
+            | "static_item"
+            | "mod_item"
+            | "impl_item"
+    ) && preceding_attributes(node)
+        .iter()
+        .any(|attribute| marks_test(*attribute, source))
+}
+
+/// The attribute items written above `node`, in source order. This
+/// grammar writes an attribute as the item's sibling, so the walk steps
+/// back from the item, over comments that may sit between the two.
+fn preceding_attributes(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut found = Vec::new();
+    let mut previous = node.prev_sibling();
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => found.push(sibling),
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = sibling.prev_sibling();
+    }
+    found.reverse();
+    found
+}
+
+/// Whether one attribute marks test code: `#[test]`, `#[tokio::test]`,
+/// `#[rstest]`, or `#[cfg(test)]`. Its text is compared with whitespace
+/// removed, so `#[ cfg ( test ) ]` counts too.
+fn marks_test(attribute_item: Node<'_>, source: &str) -> bool {
+    let Some(attribute) = attribute_item.named_child(0) else {
+        return false;
+    };
+    if attribute.kind() != "attribute" {
+        return false;
+    }
+    let text: String = source[attribute.byte_range()]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    matches!(
+        text.as_str(),
+        "test" | "tokio::test" | "rstest" | "cfg(test)"
+    )
 }
 
 /// The exclude list for reference collection on an item: its own name
@@ -632,16 +740,37 @@ mod tests {
     use crate::producer::Producer;
 
     fn extract(source: &str) -> Vec<Item> {
+        items(&extract_with("f.rs", source, ExtractOptions::all()))
+    }
+
+    fn extract_with(path: &str, source: &str, options: ExtractOptions) -> Extraction {
         let mut p = RustProducer::new().unwrap();
-        let s = p.extract(&PathBuf::from("f.rs"), source).unwrap();
-        s.iter().cloned().collect()
+        p.extract(&PathBuf::from(path), source, options).unwrap()
+    }
+
+    fn items(extraction: &Extraction) -> Vec<Item> {
+        extraction.surface.iter().cloned().collect()
+    }
+
+    fn without_tests(source: &str) -> Extraction {
+        extract_with(
+            "f.rs",
+            source,
+            ExtractOptions {
+                include_tests: false,
+            },
+        )
     }
 
     #[test]
     fn syntax_errors_are_a_parse_failure_not_an_empty_surface() {
         let mut p = RustProducer::new().unwrap();
         assert!(matches!(
-            p.extract(&PathBuf::from("f.rs"), "pub fn broken( {\n"),
+            p.extract(
+                &PathBuf::from("f.rs"),
+                "pub fn broken( {\n",
+                ExtractOptions::all()
+            ),
             Err(ProducerError::Parse)
         ));
     }
@@ -1058,5 +1187,94 @@ mod tests {
         assert_eq!(items[3].parent.as_deref(), Some("Reader"));
         let method_refs: Vec<&str> = items[3].refs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(method_refs, vec!["Chunk"]);
+    }
+
+    fn names(extraction: &Extraction) -> Vec<String> {
+        extraction
+            .surface
+            .iter()
+            .map(|item| item.id.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn test_items_are_in_the_surface_by_default() {
+        let src = concat!(
+            "#[test]\nfn works() {}\n",
+            "#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n",
+        );
+        assert_eq!(extract(src).len(), 3);
+    }
+
+    #[test]
+    fn without_tests_drops_a_cfg_test_module_and_what_it_holds() {
+        let src = concat!(
+            "pub fn connect() {}\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "    use super::*;\n",
+            "    struct Fixture;\n",
+            "    #[test]\n    fn works() {}\n",
+            "    mod nested {\n        #[tokio::test]\n        async fn inner() {}\n    }\n",
+            "}\n",
+        );
+        let extraction = without_tests(src);
+        assert_eq!(names(&extraction), vec!["connect"]);
+        assert!(extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_drops_a_cfg_test_module_inside_a_real_one() {
+        let src = concat!(
+            "pub mod api {\n",
+            "    pub fn connect() {}\n",
+            "    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn works() {}\n    }\n",
+            "}\n",
+        );
+        let extraction = without_tests(src);
+        assert_eq!(names(&extraction), vec!["api", "api::connect"]);
+        assert!(extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_drops_each_test_attribute() {
+        let src = concat!(
+            "#[test]\nfn a() {}\n",
+            "#[tokio::test]\nasync fn b() {}\n",
+            "#[rstest]\nfn c() {}\n",
+            "#[cfg(test)]\nfn d() {}\n",
+            "pub fn kept() {}\n",
+        );
+        let extraction = without_tests(src);
+        assert_eq!(names(&extraction), vec!["kept"]);
+        assert!(extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_keeps_everything_else() {
+        let src = concat!(
+            "#[derive(Debug)]\npub struct Foo {\n    x: u8,\n}\n",
+            "#[cfg(feature = \"serde\")]\nimpl Foo {\n    pub fn new() -> Self { Foo { x: 0 } }\n}\n",
+            "mod inner {\n    pub fn helper() {}\n}\n",
+        );
+        let extraction = without_tests(src);
+        assert_eq!(
+            names(&extraction),
+            vec!["Foo", "Foo::x", "Foo::new", "inner", "inner::helper"]
+        );
+        assert!(!extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_a_tests_directory_file_leaves_no_surface() {
+        let src = "pub fn integrated() {}\n";
+        let extraction = extract_with(
+            "tests/integration.rs",
+            src,
+            ExtractOptions {
+                include_tests: false,
+            },
+        );
+        assert_eq!(names(&extraction), Vec::<String>::new());
+        assert!(extraction.tests_excluded);
     }
 }

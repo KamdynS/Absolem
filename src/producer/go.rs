@@ -17,7 +17,8 @@ use tree_sitter::{Node, Parser};
 
 use crate::item::{Item, ItemId, Kind, Line, Placement, TypeRef};
 use crate::producer::{
-    Declaration, Producer, ProducerError, declaration, parse_clean, position, shape, spans_lines,
+    Declaration, ExtractOptions, Extraction, Producer, ProducerError, declaration, parse_clean,
+    position, shape, spans_lines,
 };
 use crate::surface::Surface;
 
@@ -136,16 +137,100 @@ impl GoProducer {
 }
 
 impl Producer for GoProducer {
-    fn extract(&mut self, path: &Path, source: &str) -> Result<Surface, ProducerError> {
+    fn extract(
+        &mut self,
+        path: &Path,
+        source: &str,
+        options: ExtractOptions,
+    ) -> Result<Extraction, ProducerError> {
+        // A `_test.go` file is test code whole, so there is nothing to
+        // parse: the file leaves the review with its tests.
+        if !options.include_tests && is_test_file(path) {
+            return Ok(Extraction::tests_only());
+        }
         let tree = parse_clean(&mut self.parser, source)?;
         let root = tree.root_node();
         let mut surface = Surface::new();
+        let mut tests_excluded = false;
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
+            // Go's test entry points are top-level functions, so the
+            // whole rule lives on this edge of the walk.
+            if !options.include_tests && is_test_function(child, source) {
+                tests_excluded = true;
+                continue;
+            }
             extract_into(child, source, path, &mut surface);
         }
-        Ok(surface)
+        Ok(Extraction {
+            surface,
+            tests_excluded,
+        })
     }
+}
+
+/// Whether the file is Go's own test file, by the `_test.go` suffix.
+fn is_test_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("_test.go"))
+}
+
+/// Go's test entry point prefixes, with the parameter type each one
+/// takes. An `Example` takes no parameters and no results.
+const TEST_ENTRY_POINTS: [(&str, Option<&str>); 4] = [
+    ("Test", Some("*testing.T")),
+    ("Benchmark", Some("*testing.B")),
+    ("Fuzz", Some("*testing.F")),
+    ("Example", None),
+];
+
+/// Whether a declaration is a test entry point: an entry-point prefix
+/// followed by nothing or by a name that does not start with a lowercase
+/// letter — `Testify` is a function, not a test — declared with the
+/// signature the `testing` package runs.
+fn is_test_function(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "function_declaration" {
+        return false;
+    }
+    let Some(name) = name_field(node, source) else {
+        return false;
+    };
+    let Some(entry) = TEST_ENTRY_POINTS
+        .iter()
+        .find(|(prefix, _)| is_entry_point(name, prefix))
+    else {
+        return false;
+    };
+    let params = parameter_types(node, source);
+    entry.1.map_or_else(
+        || params.is_empty() && node.child_by_field_name("result").is_none(),
+        |wanted| params == [wanted],
+    )
+}
+
+/// `Test` + nothing or a capitalised name, per `go test`'s own rule.
+fn is_entry_point(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
+}
+
+/// The type each parameter declares, as the file spells it.
+fn parameter_types<'a>(node: Node<'a>, source: &'a str) -> Vec<&'a str> {
+    let Some(params) = node.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut types = Vec::new();
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        if param.kind() != "parameter_declaration" {
+            continue;
+        }
+        if let Some(ty) = param.child_by_field_name("type") {
+            types.push(&source[ty.byte_range()]);
+        }
+    }
+    types
 }
 
 fn extract_into(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
@@ -502,16 +587,45 @@ mod tests {
     use crate::producer::Producer;
 
     fn extract(source: &str) -> Vec<Item> {
+        items(&extract_with("f.go", source, ExtractOptions::all()))
+    }
+
+    fn without_tests(source: &str) -> Extraction {
+        extract_with(
+            "f.go",
+            source,
+            ExtractOptions {
+                include_tests: false,
+            },
+        )
+    }
+
+    fn extract_with(path: &str, source: &str, options: ExtractOptions) -> Extraction {
         let mut p = GoProducer::new().unwrap();
-        let s = p.extract(&PathBuf::from("f.go"), source).unwrap();
-        s.iter().cloned().collect()
+        p.extract(&PathBuf::from(path), source, options).unwrap()
+    }
+
+    fn items(extraction: &Extraction) -> Vec<Item> {
+        extraction.surface.iter().cloned().collect()
+    }
+
+    fn names(extraction: &Extraction) -> Vec<String> {
+        extraction
+            .surface
+            .iter()
+            .map(|item| item.id.name.clone())
+            .collect()
     }
 
     #[test]
     fn syntax_errors_are_a_parse_failure_not_an_empty_surface() {
         let mut p = GoProducer::new().unwrap();
         assert!(matches!(
-            p.extract(&PathBuf::from("f.go"), "package foo\n\nfunc Broken( {\n"),
+            p.extract(
+                &PathBuf::from("f.go"),
+                "package foo\n\nfunc Broken( {\n",
+                ExtractOptions::all()
+            ),
             Err(ProducerError::Parse)
         ));
     }
@@ -765,5 +879,79 @@ mod tests {
         let method_refs: Vec<&str> = items[2].refs.iter().map(|r| r.name.as_str()).collect();
         // The receiver type is the parent, not a reference.
         assert_eq!(method_refs, vec!["Message"]);
+    }
+
+    #[test]
+    fn test_entry_points_are_in_the_surface_by_default() {
+        let src = concat!(
+            "package foo\n",
+            "func TestFoo(t *testing.T) {}\n",
+            "func Example() {}\n",
+        );
+        assert_eq!(extract(src).len(), 2);
+    }
+
+    #[test]
+    fn without_tests_drops_each_kind_of_test_entry_point() {
+        let src = concat!(
+            "package foo\n",
+            "func TestFoo(t *testing.T) {}\n",
+            "func BenchmarkFoo(b *testing.B) {}\n",
+            "func FuzzFoo(f *testing.F) {}\n",
+            "func ExampleFoo() {\n\t// Output:\n}\n",
+            "func Example() {}\n",
+            "func Connect() {}\n",
+        );
+        let extraction = without_tests(src);
+        assert_eq!(names(&extraction), vec!["Connect"]);
+        assert!(extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_keeps_functions_that_only_look_like_tests() {
+        // `go test` runs none of these: a lowercase suffix, the wrong
+        // signature, or a test-shaped name on a parameterless function.
+        let src = concat!(
+            "package foo\n",
+            "func Testify() {}\n",
+            "func Test(x int) {}\n",
+            "func ExampleWithArg(t *testing.T) {}\n",
+            "func Testing() {}\n",
+        );
+        let extraction = without_tests(src);
+        assert_eq!(
+            names(&extraction),
+            vec!["Testify", "Test", "ExampleWithArg", "Testing"]
+        );
+        assert!(!extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_drops_an_example_with_its_suffix() {
+        // `ExampleFoo_suffix` is one example among several for `Foo`; the
+        // capitalised name after the prefix is what `go test` matches.
+        let src = "package foo\nfunc ExampleFoo_suffix() {}\n";
+        assert_eq!(names(&without_tests(src)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn without_tests_a_test_file_leaves_no_surface() {
+        let src = "package foo\n\ntype helper struct{}\n\nfunc TestFoo(t *testing.T) {}\n";
+        let extraction = extract_with(
+            "client_test.go",
+            src,
+            ExtractOptions {
+                include_tests: false,
+            },
+        );
+        assert_eq!(names(&extraction), Vec::<String>::new());
+        assert!(extraction.tests_excluded);
+    }
+
+    #[test]
+    fn without_tests_a_file_without_tests_is_untouched() {
+        let extraction = without_tests("package foo\n\nfunc Connect() {}\n");
+        assert_eq!(names(&extraction), vec!["Connect"]);
+        assert!(!extraction.tests_excluded);
     }
 }
