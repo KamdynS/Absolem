@@ -11,7 +11,7 @@ consts — between two git refs, so you walk into a diff already holding a
 mental model of what changed. Bodies are not the point; the contracts
 are. The name nods to Alice's caterpillar.
 
-![absolem's TUI on a small Go change: a deleted file, new fields and methods, and a modified constructor with its referenced types expanded](docs/assets/tui.png)
+![absolem's TUI on a small Rust change: an enum variant added, a new newtype, and a trait method whose signature changed](docs/assets/tui.png)
 
 ## Install
 
@@ -35,40 +35,44 @@ absolem
 
 That reviews your branch against the branch `origin/HEAD` points at.
 `j`/`k` to move, `Tab` on a row to see the types it uses, `q` to quit.
-Piped, it prints plain text instead — the same review on a small Go
+Piped, it prints plain text instead — the same review on a small Rust
 change looks like this:
 
 ```text
 $ absolem | cat
-DELETED store/legacy.go
-  - func LegacyImport(path string) ([]Item, error)
-  - const LegacyFormat = "csv-v1"
+src/event.rs
 
-store/mem.go
+    pub enum Event
+        Event::Added(String)
+        Event::Sold(String)
+      + Event::Restocked { sku: String, quantity: u32 }
+      - Event::Imported(String)
 
-    type memStore struct
-        memStore.items map[string]Item
-        func (m *memStore) Get(ctx context.Context, sku string) (Item, error)
-        func (m *memStore) Put(ctx context.Context, item Item) error
-      + func (m *memStore) Reserve(ctx context.Context, sku string, qty int) error
+src/money.rs
 
-store/store.go
+  + pub struct Money
+      + pub Money::0: u32
 
-    type Item struct
-        Item.SKU string
-        Item.Name string
-      + Item.PriceCents int64
-      + Item.Stock int
-      - Item.Price int
+src/store.rs
 
-    type Store interface
-        Store.Get(ctx context.Context, sku string) (Item, error)
-        Store.Put(ctx context.Context, item Item) error
-      + Store.Reserve(ctx context.Context, sku string, qty int) error
+    pub struct Item
+        pub Item::name: String
+      ~ pub Item::price: Money
+          was: pub Item::price: u32
 
-  ~ func New(opts ...Option) Store
-      was: func New() Store
-  + type Option func(*memStore)
+    pub struct MemoryStore
+        MemoryStore::items: HashMap<String, Item>
+      ~ fn <MemoryStore as Store>::get(&self, name: &str) -> Option<&Item>
+          was: fn <MemoryStore as Store>::get(&self, name: &str) -> Option<Item>
+        fn <MemoryStore as Store>::put(&mut self, item: Item) -> Result<(), String>
+
+    pub trait Store
+      ~ fn Store::get(&self, name: &str) -> Option<&Item>
+          was: fn Store::get(&self, name: &str) -> Option<Item>
+        fn Store::put(&mut self, item: Item) -> Result<(), String>
+
+  ~ pub fn cheapest<'a, I>(items: I) -> Option<&'a Item> where I: IntoIterator<Item = &'a Item>
+      was: pub fn cheapest(items: &[Item]) -> Option<&Item>
 ```
 
 ## Usage
