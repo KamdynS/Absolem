@@ -66,6 +66,12 @@ fn editor_sh_args(command: &str, path: &Path, line: Line) -> Vec<OsString> {
 }
 
 impl EditorLauncher for RealEditor {
+    // The editor edge: the composition root spawns the user's editor here, the
+    // way `RealGit` owns the git subprocess (docs/STYLE.md §3).
+    #[allow(
+        clippy::disallowed_types,
+        reason = "this impl is the editor capability's real implementation"
+    )]
     fn open(&self, path: &Path, line: Line) -> std::io::Result<()> {
         let Some(command) = &self.command else {
             return Err(std::io::Error::other(

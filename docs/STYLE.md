@@ -61,16 +61,18 @@ backstopped by lints and dependency hygiene. It is binding regardless.
 
 ### 3.2 The capability seams
 
-The effectful seams `absolem` will need are capability traits, owned by
-the code that consumes them:
+The effectful seams are capability traits, owned by the code that consumes
+them. Two have landed — `GitRepo` (`RealGit` in `src/git.rs`) and
+`EditorLauncher` (`RealEditor` in `src/main.rs`); the rest are direction:
 
 - `Clock` — current time.
 - `FileSystem` — read / list.
 - `ProcessRunner` — run subprocesses (git, gopls, language servers).
-- `GitRepo` — resolve refs, read trees (built on `ProcessRunner` or gitoxide).
 - `LspClient` — navigation and Tier 1 enrichment.
 
-These are sketched, not committed. Each lands as code arrives that needs it.
+Each lands as code arrives that needs it. `RealGit` shells out to `git`
+directly; `ProcessRunner` splits out once a second consumer — an LSP
+client, a Tier 2 producer — needs the same runner.
 
 ### 3.3 Shape
 
@@ -106,12 +108,13 @@ and the panic family (`unwrap_used`, `expect_used`, `panic`, `todo`,
 
 **`clippy.toml`** closes the gap for calls the lint baseline can't catch by
 name alone — the `disallowed-types` / `disallowed-methods` mechanism for
-ambient std APIs. Starting pattern:
+ambient std APIs, enabled in `Cargo.toml` and configured at the project root:
 
 ```toml
 # clippy.toml — at project root today; per-crate once there's a workspace.
 disallowed-types = [
-  { path = "std::process::Command",      reason = "inject a ProcessRunner" },
+  { path = "std::process::Command", reason = "inject a ProcessRunner" },
+  { path = "std::fs::File",         reason = "inject a FileSystem" },
 ]
 disallowed-methods = [
   { path = "std::time::SystemTime::now", reason = "inject a Clock" },
@@ -119,8 +122,18 @@ disallowed-methods = [
   { path = "std::fs::read",              reason = "inject a FileSystem" },
   { path = "std::fs::read_to_string",    reason = "inject a FileSystem" },
   { path = "std::fs::write",             reason = "inject a FileSystem" },
+  { path = "std::fs::read_dir",          reason = "inject a FileSystem" },
+  { path = "std::fs::create_dir_all",    reason = "inject a FileSystem" },
+  { path = "std::fs::remove_file",       reason = "inject a FileSystem" },
+  { path = "std::fs::remove_dir_all",    reason = "inject a FileSystem" },
 ]
 ```
+
+The only exemptions are the two effectful seams, each carrying an `#[allow]`
+with a `reason` where the real capability is implemented: `src/git.rs`
+(module-level) and the editor launcher in `src/main.rs` (item-level). The
+end-to-end suite allows them too, because exercising the real capabilities is
+its job. A third exemption is a design event — say why in the MR.
 
 Together with structural exclusion (§3.1.3), this gives three layers of
 enforcement: lints, disallowed lists, and reachability through the
@@ -145,8 +158,9 @@ actually appear, not to re-cover what the fakes already prove.
 - **Binary entry point:** `anyhow` for top-level wiring and human-facing
   context.
 - **No `unwrap` / `expect` / `panic` in library paths.** The rare invariant
-  that truly cannot fail uses `expect("explicit reason")`, with the reason
-  documenting *why* it's unreachable.
+  that truly cannot fail uses `expect("explicit reason")` under a local
+  `#[allow(clippy::expect_used)]`, with the reason documenting *why* it's
+  unreachable.
 
 ## 5. Naming & modules
 

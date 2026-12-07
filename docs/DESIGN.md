@@ -33,8 +33,13 @@ At maturity, the same engine feeds three places a reviewer might want it:
 They look like three products; they share a *symbol graph*. Unify at the
 core, vary the chrome.
 
-The current target is the smallest end-to-end thing: a syntactic TUI
-showing what items changed in a Go MR. Everything beyond is direction.
+The current target is the semantic tier: Go goes through gopls, so the
+`TypeRef` edges the syntactic tier only displays become resolved, and the
+TUI's jump out to `$EDITOR` grows into real go-to-definition /
+find-references. The smallest end-to-end thing — a syntactic TUI showing
+what items changed in a Go MR — has landed, along with a second language,
+three more frontends, and the reference graph (§7). Everything beyond is
+direction.
 
 ## 3. The backend/frontend distinction
 
@@ -102,8 +107,10 @@ per-language analyzer. Language data comes from things that either compile
 into our binary or the user already has. In order of preference:
 
 1. **In-process tree-sitter (Tier 0 — Syntactic).** Grammars are C, vendored
-   in. Adding a language is a `.scm` query file — data, not code. The
-   breadth mechanism.
+   in. Adding a language is a `Producer` impl — a walker over the parsed
+   tree, plus one entry in `Registry::with_defaults`. The grammar is data;
+   the walker is code we own, one file per language, and it stays shallow:
+   it reads structure, never types.
 2. **LSP against the user's own language server (Tier 1 — Semantic).** gopls,
    rust-analyzer, tsserver. Drives navigation; can enrich extraction.
 3. **CLI tooling the user already has (Tier 2 — Semantic).** Where a
