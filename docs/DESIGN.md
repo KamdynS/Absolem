@@ -175,5 +175,6 @@ not a license to accept it.
 ## 8. Document map
 
 - [`DESIGN.md`](./DESIGN.md) — this file. Direction and load-bearing distinctions.
+- [`EXAMPLES.md`](./EXAMPLES.md) — real reviews of this repo's own merged changes.
 - [`STYLE.md`](./STYLE.md) — Rust style and the capability-injection rule.
 - [`AGENTS.md`](./AGENTS.md) — how to work in this repo: cadence, MR hygiene, DoD.
