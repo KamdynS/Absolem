@@ -523,8 +523,9 @@ fn extract_impl(node: Node<'_>, source: &str, path: &Path, scope: &Scope, out: &
 }
 
 /// Pushes one member of a composite item: its id is `qualified`, its
-/// signature is the declaration as written, and its parent is the bare
-/// name of the composite it belongs to. `placement` says where the source
+/// signature is the declaration as written, and its parent is the name of
+/// the composite it belongs to — module-qualified when that composite is
+/// declared inside an inline module. `placement` says where the source
 /// writes it. `exclude` names never become refs: the parent, its generic
 /// parameters, and the member's own.
 #[allow(clippy::too_many_arguments)]

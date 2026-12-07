@@ -55,11 +55,13 @@ pub(crate) struct Item {
     /// from.
     pub(crate) line: Line,
     /// The composite this item is a member of — the *name* of the
-    /// enclosing struct/interface/enum/trait (or a method's receiver
-    /// type). A name, not an `ItemId`: a producer sees one file, and the
-    /// parent of an `impl` member may be declared in another. Grouping
-    /// resolves it against the same file's items and degrades to a flat
-    /// row when nothing matches.
+    /// enclosing module, struct, interface, enum, or trait (or a method's
+    /// receiver type), qualified by the module path when that composite
+    /// is itself declared inside one (`inner::S`). A name, not an
+    /// `ItemId`: a producer sees one file, and the parent of an `impl`
+    /// member may be declared in another. Grouping resolves it against
+    /// the same file's items, at any depth, and degrades to a flat row
+    /// when nothing matches.
     pub(crate) parent: Option<String>,
     /// Types this item's signature references, in source order, deduped.
     pub(crate) refs: Vec<TypeRef>,
