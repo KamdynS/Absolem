@@ -13,10 +13,11 @@ Read alongside [`DESIGN.md`](./DESIGN.md) (architecture).
 
 ## 1. Toolchain
 
-- **Stable Rust, 2024 edition.** Pin via `rust-toolchain.toml` once the
-  walking-skeleton MR lands.
+- **Stable Rust, 2024 edition.** `rust-toolchain.toml` pins an exact
+  stable release with rustfmt and clippy; CI resolves the same pin.
+  Bumping it is a deliberate change that fixes any new lints in the same MR.
 - `cargo fmt` and `cargo clippy` are not optional. CI runs `cargo fmt
-  --check` and `cargo clippy -- -D warnings`.
+  --all -- --check` and `cargo clippy --all-targets -- -D warnings`.
 - No nightly in the build. If a future Tier 2 Rust producer needs nightly
   rustdoc, it is invoked as an external process behind a capability (see
   §3), never as a build toolchain.
