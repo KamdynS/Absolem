@@ -10,14 +10,15 @@ mod render;
 mod surface;
 mod tui;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 
 use crate::core::{FileChange, FileChangeKind, TypeIndex, diff};
-use crate::git::{ChangeStatus, ChangedFile, DiffMode, GitRepo, RealGit, RefRange, Rev};
+use crate::git::{ChangeStatus, ChangedFile, DiffMode, GitError, GitRepo, RealGit, RefRange, Rev};
 use crate::item::Line;
 use crate::producer::{Producer, ProducerError, Registry};
 use crate::surface::Surface;
@@ -136,16 +137,24 @@ impl Cli {
     }
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run(&Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "absolem: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+fn run(cli: &Cli) -> Result<()> {
     // All paths in a review are repo-root-relative, so the process is
     // re-homed to the top level: running from a subdirectory then
     // behaves identically to running from the root.
     let cwd = std::env::current_dir().context("failed to read current working directory")?;
     let repo_root = RealGit::new(cwd)
         .toplevel()
-        .context("not inside a git repository")?;
+        .map_err(|_| anyhow!("not inside a git repository"))?;
     let git = RealGit::new(repo_root.clone());
 
     let range = match cli.pr {
@@ -161,32 +170,19 @@ fn main() -> Result<()> {
         }
         None => resolve_range(&git, cli.range.as_deref(), cli.worktree)?,
     };
+    verify_range(&git, &range)?;
+    // Before the diff: a three-dot diff with no merge base fails inside
+    // git, where the shallow-clone hint cannot be attached.
+    let base_rev = base_rev(&git, &range)?;
     let changed = git
         .changed_files(&range)
-        .with_context(|| format!("git diff {}..{} failed", range.base, range.head))?;
+        .with_context(|| format!("git diff {range} failed"))?;
 
     let mut registry = Registry::with_defaults().context("failed to initialize parsers")?;
     let source_files: Vec<_> = changed
         .into_iter()
         .filter(|f| registry.supports(&f.path))
         .collect();
-
-    // Three-dot reviews compare against the merge base, so base content
-    // must be read there — not at the base tip, which may have moved on.
-    // The working tree's merge base is HEAD's.
-    let base_rev = match range.mode {
-        DiffMode::MergeBase => {
-            let head_commit = match &range.head {
-                Rev::Ref(name) => name.as_str(),
-                Rev::WorkingTree => "HEAD",
-            };
-            let sha = git
-                .merge_base(&range.base, head_commit)
-                .with_context(|| format!("git merge-base {} {head_commit} failed", range.base))?;
-            Rev::Ref(sha)
-        }
-        DiffMode::Direct => Rev::Ref(range.base.clone()),
-    };
 
     let review = build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
 
@@ -213,6 +209,76 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Three-dot reviews compare against the merge base, so base content
+/// must be read there — not at the base tip, which may have moved on.
+/// The working tree's merge base is HEAD's.
+fn base_rev(git: &impl GitRepo, range: &RefRange) -> Result<Rev> {
+    let head_commit = match (&range.head, range.mode) {
+        (_, DiffMode::Direct) => return Ok(Rev::Ref(range.base.clone())),
+        (Rev::Ref(name), DiffMode::MergeBase) => name.as_str(),
+        (Rev::WorkingTree, DiffMode::MergeBase) => "HEAD",
+    };
+    match git.merge_base(&range.base, head_commit) {
+        Ok(sha) => Ok(Rev::Ref(sha)),
+        Err(GitError::NoMergeBase) => Err(anyhow!(
+            "`{}` and `{head_commit}` share no merge base. In a shallow clone, fetch full \
+             history (`git fetch --unshallow`, or `fetch-depth: 0` with actions/checkout); \
+             to compare the tips directly, use `{}..{head_commit}`",
+            range.base,
+            range.base,
+        )),
+        Err(e) => Err(anyhow!(e).context(format!(
+            "git merge-base {} {head_commit} failed",
+            range.base
+        ))),
+    }
+}
+
+/// An unborn HEAD — an empty repository, or an orphan branch — has
+/// nothing to review against; saying so beats the "no default base" or
+/// "unknown ref" errors it would otherwise hit. Only reviews that need
+/// HEAD check it: two explicit refs compare fine without one.
+fn ensure_has_commits(git: &impl GitRepo) -> Result<()> {
+    if git
+        .ref_exists("HEAD")
+        .context("git rev-parse HEAD failed")?
+    {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "HEAD has no commits yet (an empty repository or an unborn branch); there is \
+             nothing to review against it, so commit first or pass two refs to compare"
+        ))
+    }
+}
+
+/// Every side of the range must name a commit before git sees it in any
+/// other position, so a typo — or a `-`-prefixed string that git would
+/// read as an option — stops here with a clear message.
+fn verify_range(git: &impl GitRepo, range: &RefRange) -> Result<()> {
+    // A working-tree review needs HEAD only to find its merge base.
+    let head = match (&range.head, range.mode) {
+        (Rev::Ref(name), _) => Some(name.as_str()),
+        (Rev::WorkingTree, DiffMode::MergeBase) => Some("HEAD"),
+        (Rev::WorkingTree, DiffMode::Direct) => None,
+    };
+    for rev in std::iter::once(range.base.as_str()).chain(head) {
+        if !git
+            .ref_exists(rev)
+            .with_context(|| format!("git rev-parse {rev} failed"))?
+        {
+            if rev == "HEAD" {
+                ensure_has_commits(git)?;
+            }
+            return Err(anyhow!(
+                "`{rev}` is not a commit in this repository; check the branch, tag or SHA, \
+                 and `git fetch` it if it only exists on a remote"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -358,6 +424,7 @@ fn resolve_base(git: &impl GitRepo) -> Result<String> {
             return Ok((*candidate).to_owned());
         }
     }
+    ensure_has_commits(git)?;
     Err(anyhow!(
         "no default base found (tried {}); pass one explicitly, e.g. `absolem <base>`",
         DEFAULT_BASES.join(", ")
@@ -374,10 +441,15 @@ mod tests {
     use crate::git::{ChangedFile, GitError};
 
     #[derive(Default)]
+    #[allow(clippy::struct_excessive_bools)]
     struct FakeGit {
         main_exists: bool,
         master_exists: bool,
         local_main_exists: bool,
+        /// Refs that resolve besides the default-base candidates.
+        refs: &'static [&'static str],
+        no_commits: bool,
+        no_merge_base: bool,
         files: Vec<ChangedFile>,
         contents: HashMap<String, String>,
     }
@@ -388,7 +460,8 @@ mod tests {
                 "origin/main" => self.main_exists,
                 "origin/master" => self.master_exists,
                 "main" => self.local_main_exists,
-                _ => false,
+                "HEAD" => !self.no_commits,
+                other => self.refs.contains(&other),
             })
         }
 
@@ -398,6 +471,9 @@ mod tests {
 
         /// Identity: the fake treats every base ref as its own merge base.
         fn merge_base(&self, a: &str, _b: &str) -> Result<String, GitError> {
+            if self.no_merge_base {
+                return Err(GitError::NoMergeBase);
+            }
             Ok(a.to_owned())
         }
 
@@ -475,6 +551,106 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve_base(&git).unwrap(), "origin/master");
+    }
+
+    fn range(base: &str, head: Rev, mode: DiffMode) -> RefRange {
+        RefRange {
+            base: base.into(),
+            head,
+            mode,
+        }
+    }
+
+    #[test]
+    fn verify_range_rejects_an_unknown_side() {
+        let git = FakeGit {
+            refs: &["feature"],
+            ..Default::default()
+        };
+        let head = Rev::Ref("feature".into());
+        let err = verify_range(&git, &range("nosuchref", head, DiffMode::MergeBase))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`nosuchref` is not a commit"), "{err}");
+        let err = verify_range(
+            &git,
+            &range("feature", Rev::Ref("--output=x".into()), DiffMode::Direct),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`--output=x` is not a commit"), "{err}");
+    }
+
+    #[test]
+    fn verify_range_accepts_known_sides_and_the_worktree() {
+        let git = FakeGit {
+            refs: &["feature"],
+            ..Default::default()
+        };
+        verify_range(
+            &git,
+            &range("feature", Rev::Ref("HEAD".into()), DiffMode::MergeBase),
+        )
+        .unwrap();
+        verify_range(
+            &git,
+            &range("feature", Rev::WorkingTree, DiffMode::MergeBase),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unborn_head_still_compares_two_explicit_refs() {
+        let git = FakeGit {
+            refs: &["feature"],
+            local_main_exists: true,
+            no_commits: true,
+            ..Default::default()
+        };
+        let explicit = range("main", Rev::Ref("feature".into()), DiffMode::MergeBase);
+        verify_range(&git, &explicit).unwrap();
+        let worktree = range("main", Rev::WorkingTree, DiffMode::MergeBase);
+        let err = verify_range(&git, &worktree).unwrap_err().to_string();
+        assert!(err.contains("no commits yet"), "{err}");
+        let default_head = range("main", Rev::Ref("HEAD".into()), DiffMode::MergeBase);
+        let err = verify_range(&git, &default_head).unwrap_err().to_string();
+        assert!(err.contains("no commits yet"), "{err}");
+        let err = resolve_base(&FakeGit {
+            no_commits: true,
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no commits yet"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_repository_has_nothing_to_review() {
+        let git = FakeGit {
+            no_commits: true,
+            ..Default::default()
+        };
+        let err = ensure_has_commits(&git).unwrap_err().to_string();
+        assert!(err.contains("no commits yet"), "{err}");
+        ensure_has_commits(&FakeGit::default()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_merge_base_suggests_full_history() {
+        let git = FakeGit {
+            no_merge_base: true,
+            ..Default::default()
+        };
+        let three_dot = range("origin/main", Rev::Ref("HEAD".into()), DiffMode::MergeBase);
+        let err = base_rev(&git, &three_dot).unwrap_err().to_string();
+        assert!(err.contains("share no merge base"), "{err}");
+        assert!(err.contains("fetch-depth: 0"), "{err}");
+        assert!(err.contains("`origin/main..HEAD`"), "{err}");
+        let two_dot = range("origin/main", Rev::Ref("HEAD".into()), DiffMode::Direct);
+        assert_eq!(
+            base_rev(&git, &two_dot).unwrap(),
+            Rev::Ref("origin/main".into())
+        );
     }
 
     #[test]

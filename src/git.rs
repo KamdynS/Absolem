@@ -10,6 +10,8 @@ pub(crate) enum GitError {
     Spawn(#[from] std::io::Error),
     #[error("git exited with status {status}: {stderr}")]
     GitFailed { status: i32, stderr: String },
+    #[error("the commits share no history")]
+    NoMergeBase,
     #[error("unexpected git output: {0}")]
     UnexpectedOutput(String),
     #[error("failed to read {path} from the working tree: {reason}")]
@@ -31,6 +33,16 @@ impl fmt::Display for Rev {
             Self::Ref(name) => name.fmt(f),
             Self::WorkingTree => "worktree".fmt(f),
         }
+    }
+}
+
+impl fmt::Display for RefRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dots = match self.mode {
+            DiffMode::MergeBase => "...",
+            DiffMode::Direct => "..",
+        };
+        write!(f, "{}{dots}{}", self.base, self.head)
     }
 }
 
@@ -72,8 +84,9 @@ pub(crate) enum ChangeStatus {
 }
 
 pub(crate) trait GitRepo {
-    /// Returns true if `ref_name` resolves; used to choose between
-    /// `origin/main` and `origin/master`.
+    /// Returns true if `ref_name` resolves to a commit. Picks the
+    /// default base, and validates every user-supplied side before any
+    /// other git call sees it.
     fn ref_exists(&self, ref_name: &str) -> Result<bool, GitError>;
 
     /// Files changed across `range`, honoring its two-dot/three-dot
@@ -82,7 +95,8 @@ pub(crate) trait GitRepo {
 
     /// The merge base of two refs. Three-dot reviews read base content
     /// here, so work that landed on base after the branch point is not
-    /// misattributed to the branch.
+    /// misattributed to the branch. Fails with `NoMergeBase` when the
+    /// refs share no history — or none that a shallow clone holds.
     fn merge_base(&self, a: &str, b: &str) -> Result<String, GitError>;
 
     /// Read the contents of `path` at `rev` — a committed ref or the
@@ -139,10 +153,7 @@ impl RealGit {
     fn run_checked(&self, args: &[&str]) -> Result<String, GitError> {
         let output = self.run(args)?;
         if !output.status.success() {
-            return Err(GitError::GitFailed {
-                status: output.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
+            return Err(failure(&output));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -151,7 +162,13 @@ impl RealGit {
 impl GitRepo for RealGit {
     fn ref_exists(&self, ref_name: &str) -> Result<bool, GitError> {
         Ok(self
-            .run(&["rev-parse", "--verify", "--quiet", ref_name])?
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{ref_name}^{{commit}}"),
+            ])?
             .status
             .success())
     }
@@ -167,7 +184,13 @@ impl GitRepo for RealGit {
             (Rev::WorkingTree, DiffMode::Direct) => range.base.clone(),
             (Rev::WorkingTree, DiffMode::MergeBase) => self.merge_base(&range.base, "HEAD")?,
         };
-        let raw = self.run_checked(&["diff", "--name-status", "-z", &range_arg])?;
+        let raw = self.run_checked(&[
+            "diff",
+            "--name-status",
+            "-z",
+            "--end-of-options",
+            &range_arg,
+        ])?;
         let mut files = parse_name_status(&raw)?;
         // `git diff` never reports untracked files, but a brand-new
         // uncommitted file is exactly what a working-tree review is for.
@@ -188,14 +211,23 @@ impl GitRepo for RealGit {
     }
 
     fn merge_base(&self, a: &str, b: &str) -> Result<String, GitError> {
-        Ok(self.run_checked(&["merge-base", a, b])?.trim().to_owned())
+        let output = self.run(&["merge-base", "--end-of-options", a, b])?;
+        // Exit 1 with no output is git's "no common ancestor"; bad refs
+        // exit 128 and stay ordinary failures.
+        if output.status.code() == Some(1) && output.stdout.is_empty() {
+            return Err(GitError::NoMergeBase);
+        }
+        if !output.status.success() {
+            return Err(failure(&output));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     fn read_at(&self, rev: &Rev, path: &Path) -> Result<String, GitError> {
         match rev {
             Rev::Ref(name) => {
                 let spec = format!("{}:{}", name, path.display());
-                self.run_checked(&["show", &spec])
+                self.run_checked(&["show", "--end-of-options", &spec])
             }
             Rev::WorkingTree => std::fs::read_to_string(self.repo_dir.join(path)).map_err(|e| {
                 GitError::WorktreeRead {
@@ -208,7 +240,14 @@ impl GitRepo for RealGit {
 
     fn ls_files(&self, rev: &Rev) -> Result<Vec<PathBuf>, GitError> {
         let raw = match rev {
-            Rev::Ref(name) => self.run_checked(&["ls-tree", "-r", "--name-only", "-z", name])?,
+            Rev::Ref(name) => self.run_checked(&[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                "--end-of-options",
+                name,
+            ])?,
             Rev::WorkingTree => self.run_checked(&[
                 "ls-files",
                 "--cached",
@@ -229,6 +268,13 @@ impl GitRepo for RealGit {
         let refspec = pr_refspec(origin.trim(), number);
         self.run_checked(&["fetch", "origin", &refspec])?;
         Ok("FETCH_HEAD".to_owned())
+    }
+}
+
+fn failure(output: &std::process::Output) -> GitError {
+    GitError::GitFailed {
+        status: output.status.code().unwrap_or(-1),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     }
 }
 
@@ -286,6 +332,17 @@ fn parse_name_status(output: &str) -> Result<Vec<ChangedFile>, GitError> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_display_matches_its_diff_mode() {
+        let range = |mode| RefRange {
+            base: "main".into(),
+            head: Rev::Ref("feature".into()),
+            mode,
+        };
+        assert_eq!(range(DiffMode::MergeBase).to_string(), "main...feature");
+        assert_eq!(range(DiffMode::Direct).to_string(), "main..feature");
+    }
 
     #[test]
     fn parses_added_modified_deleted() {
