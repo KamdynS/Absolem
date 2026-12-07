@@ -16,12 +16,23 @@ are. The name nods to Alice's caterpillar.
 ## Install
 
 ```sh
+brew install KamdynS/tap/absolem
+```
+
+That is the tap, not homebrew-core, which is why the `KamdynS/tap/`
+prefix stays on the command. It installs a prebuilt binary, so no Rust
+toolchain is needed.
+
+Or with a toolchain:
+
+```sh
 cargo install --locked --git https://github.com/KamdynS/Absolem
 ```
 
 One binary; grammars are vendored in. Needs Rust 1.88 or newer. Once
 absolem is published to crates.io, `cargo install absolem` will do the
-same. Prebuilt binaries are coming with the first release.
+same. The release also carries prebuilt binaries for macOS and Linux,
+along with an installer script.
 
 From a clone: `cargo install --locked --path .`
 
