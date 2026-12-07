@@ -33,6 +33,7 @@ use crate::core::{
     Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex,
 };
 use crate::item::{ItemId, Line as SourceLine};
+use crate::render::summarize;
 
 /// The authority to open the user's editor at a location. The TUI can
 /// spawn a process no other way: only the composition root constructs
@@ -1051,30 +1052,6 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
         }
     }
     b.into_rendered()
-}
-
-/// The title-bar summary: `5 files · +12 ~3 -4`, with a deleted file's
-/// items tallied as removed.
-fn summarize(review: &[FileChange]) -> String {
-    let (mut added, mut modified, mut removed) = (0usize, 0usize, 0usize);
-    let mut tally = |view: &ItemView| match view.status {
-        ItemStatus::Added => added += 1,
-        ItemStatus::Modified { .. } => modified += 1,
-        ItemStatus::Removed => removed += 1,
-        ItemStatus::Unchanged => {}
-    };
-    for file in review {
-        let (FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset)) = &file.kind;
-        for block in &changeset.blocks {
-            tally(block);
-            for member in &block.members {
-                tally(member);
-            }
-        }
-    }
-    let files = review.len();
-    let plural = if files == 1 { "file" } else { "files" };
-    format!("{files} {plural} · +{added} ~{modified} -{removed}")
 }
 
 /// Runs the interactive view until the user quits. The effectful edge:

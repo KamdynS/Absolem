@@ -1,55 +1,150 @@
-//! The markdown frontend: renders a review as forge-flavored markdown
-//! for a CI pipeline comment. Pure — takes `&mut impl Write` like the
-//! other text frontends.
+//! The markdown frontend: renders a review as a ready-to-post CI
+//! comment. Pure — takes `&mut impl Write` like the other text
+//! frontends, and the range it reports as data in `ReviewMeta`.
 //!
-//! Each file is a bold heading over a diff-language code fence, so
-//! GitHub/GitLab color added lines green and removed lines red. A
+//! The comment opens with a hidden `<!-- absolem -->` marker so a CI
+//! job can find and update its previous comment, then a header with the
+//! range and change counts. Each file is a bold heading over a
+//! diff-language code fence, so GitHub/GitLab color added lines green
+//! and removed lines red; a long fence folds under `<details>`. A
 //! modified item renders as a remove/add pair — the diff idiom readers
 //! already know — and unchanged context rows carry the leading space of
 //! a diff context line. Members are indented under their block header.
+//! Files that would push the comment past GitHub's size limit are
+//! dropped with a visible note.
 
 use std::io::{self, Write};
 
-use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
-use crate::render::empty_note;
+use crate::core::{ChangeSet, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::render::{ReviewMeta, empty_note, summarize};
+
+/// Lets a CI job find the comment it posted last time.
+const MARKER: &str = "<!-- absolem -->";
+/// GitHub rejects longer comments; GitLab allows more.
+const COMMENT_LIMIT: usize = 65_536;
+/// Room held back for the truncation note.
+const NOTE_RESERVE: usize = 256;
+/// Fences longer than this many lines fold under `<details>`.
+const FOLD_LINES: usize = 20;
 
 pub(crate) fn render_markdown(
     out: &mut impl Write,
     review: &[FileChange],
-    coverage: Coverage,
+    meta: &ReviewMeta<'_>,
 ) -> io::Result<()> {
-    writeln!(out, "### absolem — shape of the change")?;
+    render_within(out, review, meta, COMMENT_LIMIT)
+}
+
+/// Renders whole files in order while they fit in `limit` bytes; bytes
+/// bound characters from above, so the comment stays under the limit.
+fn render_within(
+    out: &mut impl Write,
+    review: &[FileChange],
+    meta: &ReviewMeta<'_>,
+    limit: usize,
+) -> io::Result<()> {
+    let range = code_span(&meta.range.to_string());
+    let mut head = Vec::new();
+    writeln!(head, "{MARKER}")?;
+    writeln!(head, "### absolem — shape of the change")?;
+    writeln!(head)?;
     if review.is_empty() {
-        writeln!(out)?;
-        writeln!(out, "_{}_", empty_note(coverage))?;
-        return Ok(());
+        writeln!(head, "{range}")?;
+        writeln!(head)?;
+        writeln!(head, "_{}_", empty_note(meta.coverage))?;
+        return out.write_all(&head);
     }
+    writeln!(head, "{range} · {}", summarize(review))?;
+    let budget = limit.saturating_sub(head.len() + NOTE_RESERVE);
+    let mut body = Vec::new();
+    let mut shown = 0;
     for file in review {
-        writeln!(out)?;
-        match &file.kind {
-            FileChangeKind::Deleted(changeset) => {
-                writeln!(out, "**`{}`** — deleted", file.path.display())?;
-                if !changeset.is_empty() {
-                    writeln!(out)?;
-                    render_fence(out, changeset)?;
-                }
-            }
-            FileChangeKind::Changed(changeset) => {
-                writeln!(out, "**`{}`**", file.path.display())?;
-                writeln!(out)?;
-                render_fence(out, changeset)?;
-            }
+        let mut section = Vec::new();
+        render_file(&mut section, file)?;
+        if body.len() + section.len() > budget {
+            break;
         }
+        body.append(&mut section);
+        shown += 1;
+    }
+    out.write_all(&head)?;
+    out.write_all(&body)?;
+    let omitted = review.len() - shown;
+    if omitted > 0 {
+        writeln!(out)?;
+        writeln!(
+            out,
+            "> **Truncated:** {omitted} of {} files not shown, to stay under GitHub's \
+             65,536-character comment limit. Run absolem locally for the full review.",
+            review.len()
+        )?;
     }
     Ok(())
+}
+
+fn render_file(out: &mut impl Write, file: &FileChange) -> io::Result<()> {
+    let (changeset, suffix) = match &file.kind {
+        FileChangeKind::Deleted(changeset) => (changeset, " — deleted"),
+        FileChangeKind::Changed(changeset) => (changeset, ""),
+    };
+    let path = file.path.display().to_string();
+    writeln!(out)?;
+    if changeset.is_empty() {
+        return writeln!(out, "**{}**{suffix}", code_span(&path));
+    }
+    let mut fence = Vec::new();
+    render_fence(&mut fence, changeset)?;
+    let lines = fence.split(|&b| b == b'\n').count().saturating_sub(3);
+    if lines > FOLD_LINES {
+        writeln!(out, "<details>")?;
+        writeln!(
+            out,
+            "<summary><b><code>{}</code></b>{suffix} · {lines} lines</summary>",
+            html_escape(&path)
+        )?;
+        writeln!(out)?;
+        out.write_all(&fence)?;
+        writeln!(out)?;
+        writeln!(out, "</details>")
+    } else {
+        writeln!(out, "**{}**{suffix}", code_span(&path))?;
+        writeln!(out)?;
+        out.write_all(&fence)
+    }
+}
+
+/// A code span that shows `text` literally: its delimiter is one
+/// backtick longer than any run inside, padded when `text` touches the
+/// edge with a backtick or space (`CommonMark` strips one pad per side).
+fn code_span(text: &str) -> String {
+    let (mut longest, mut run) = (0, 0);
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let ticks = "`".repeat(longest + 1);
+    let edges = ['`', ' '];
+    let pad = if text.starts_with(edges) || text.ends_with(edges) {
+        " "
+    } else {
+        ""
+    };
+    format!("{ticks}{pad}{text}{pad}{ticks}")
+}
+
+/// Text inside the `<summary>` HTML, where markdown is not parsed.
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn render_fence(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
     writeln!(out, "```diff")?;
     let mut prev_was_composite = false;
-    for block in &changeset.blocks {
+    for (i, block) in changeset.blocks.iter().enumerate() {
         let composite = !block.members.is_empty();
-        if composite || prev_was_composite {
+        if i > 0 && (composite || prev_was_composite) {
             writeln!(out)?;
         }
         render_row(out, block, "")?;
@@ -81,6 +176,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::core::{Coverage, Tier};
+    use crate::git::{DiffMode, RefRange, Rev};
     use crate::item::{Item, ItemId, Kind, Line};
 
     fn item(name: &str, sig: &str) -> Item {
@@ -123,8 +220,23 @@ mod tests {
     }
 
     fn render_covering(review: &[FileChange], coverage: Coverage) -> String {
+        render_limited(review, coverage, COMMENT_LIMIT)
+    }
+
+    fn render_limited(review: &[FileChange], coverage: Coverage, limit: usize) -> String {
+        let range = RefRange {
+            base: "main".into(),
+            head: Rev::Ref("feat".into()),
+            mode: DiffMode::MergeBase,
+        };
+        let meta = ReviewMeta {
+            absolem: "9.9.9",
+            range: &range,
+            tier: Tier::Syntactic,
+            coverage,
+        };
         let mut buf = Vec::new();
-        render_markdown(&mut buf, review, coverage).unwrap();
+        render_within(&mut buf, review, &meta, limit).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -132,7 +244,7 @@ mod tests {
     fn empty_review_says_so() {
         assert_eq!(
             render(&[]),
-            "### absolem — shape of the change\n\n_No structural changes — the API surface is untouched._\n"
+            "<!-- absolem -->\n### absolem — shape of the change\n\n`main...feat`\n\n_No structural changes — the API surface is untouched._\n"
         );
     }
 
@@ -144,7 +256,7 @@ mod tests {
         };
         assert_eq!(
             render_covering(&[], coverage),
-            "### absolem — shape of the change\n\n_No Go or Rust files changed (2 other files skipped)._\n"
+            "<!-- absolem -->\n### absolem — shape of the change\n\n`main...feat`\n\n_No Go or Rust files changed (2 other files skipped)._\n"
         );
     }
 
@@ -167,7 +279,10 @@ mod tests {
         assert_eq!(
             render(&review),
             concat!(
+                "<!-- absolem -->\n",
                 "### absolem — shape of the change\n",
+                "\n",
+                "`main...feat` · 1 file · +1 ~1 -1\n",
                 "\n",
                 "**`a.go`**\n",
                 "\n",
@@ -198,7 +313,10 @@ mod tests {
         assert_eq!(
             render(&review),
             concat!(
+                "<!-- absolem -->\n",
                 "### absolem — shape of the change\n",
+                "\n",
+                "`main...feat` · 1 file · +2 ~0 -0\n",
                 "\n",
                 "**`item.rs`**\n",
                 "\n",
@@ -211,6 +329,17 @@ mod tests {
                 "```\n",
             )
         );
+    }
+
+    #[test]
+    fn fence_opening_on_a_composite_has_no_blank_line() {
+        let block = ItemView {
+            status: ItemStatus::Unchanged,
+            item: item("T", "type T struct"),
+            members: vec![leaf(ItemStatus::Added, "T.X", "X int")],
+        };
+        let review = vec![changed("t.go", vec![block])];
+        assert!(render(&review).contains("```diff\n  type T struct\n+   X int\n```\n"));
     }
 
     #[test]
@@ -231,7 +360,10 @@ mod tests {
         assert_eq!(
             render(&review),
             concat!(
+                "<!-- absolem -->\n",
                 "### absolem — shape of the change\n",
+                "\n",
+                "`main...feat` · 3 files · +1 ~0 -1\n",
                 "\n",
                 "**`a.go`**\n",
                 "\n",
@@ -248,5 +380,74 @@ mod tests {
                 "**`empty.go`** — deleted\n",
             )
         );
+    }
+
+    fn leaves(n: usize) -> Vec<ItemView> {
+        (0..n)
+            .map(|i| leaf(ItemStatus::Added, "F", &format!("func F{i}(x int) error")))
+            .collect()
+    }
+
+    #[test]
+    fn comment_opens_with_the_upsert_marker() {
+        let review = vec![changed("a.go", leaves(1))];
+        assert!(render(&review).starts_with("<!-- absolem -->\n### absolem"));
+        assert!(render(&[]).starts_with("<!-- absolem -->\n### absolem"));
+    }
+
+    #[test]
+    fn long_fences_fold_under_details() {
+        let review = vec![
+            changed("short.go", leaves(FOLD_LINES)),
+            changed("long.go", leaves(FOLD_LINES + 1)),
+        ];
+        let out = render(&review);
+        assert!(out.contains("\n**`short.go`**\n\n```diff\n"));
+        assert!(out.contains(
+            "\n<details>\n<summary><b><code>long.go</code></b> · 21 lines</summary>\n\n```diff\n"
+        ));
+        assert!(out.ends_with("```\n\n</details>\n"));
+    }
+
+    #[test]
+    fn huge_review_truncates_under_githubs_limit() {
+        let review: Vec<_> = (0..3000)
+            .map(|i| changed(&format!("pkg/file{i}.go"), leaves(1)))
+            .collect();
+        let out = render(&review);
+        assert!(out.chars().count() <= COMMENT_LIMIT);
+        assert!(out.contains("· 3000 files · +3000 ~0 -0\n"));
+        let shown = out.matches("```diff").count();
+        assert!(shown > 0 && shown < 3000);
+        assert!(out.ends_with(&format!(
+            "> **Truncated:** {} of 3000 files not shown, to stay under GitHub's \
+             65,536-character comment limit. Run absolem locally for the full review.\n",
+            3000 - shown
+        )));
+    }
+
+    #[test]
+    fn truncation_drops_the_file_that_crosses_the_limit() {
+        let review = vec![changed("a.go", leaves(1)), changed("b.go", leaves(1))];
+        let coverage = Coverage {
+            analyzed: 2,
+            skipped: 0,
+        };
+        let full = render_covering(&review, coverage);
+        let fits = render_limited(&review, coverage, full.len() + NOTE_RESERVE);
+        assert_eq!(fits, full);
+        let over = render_limited(&review, coverage, full.len() + NOTE_RESERVE - 1);
+        assert!(over.contains("**`a.go`**") && !over.contains("**`b.go`**"));
+        assert!(over.contains("> **Truncated:** 1 of 2 files not shown"));
+    }
+
+    #[test]
+    fn paths_render_literally() {
+        assert_eq!(code_span("a_*b*<i>.go"), "`a_*b*<i>.go`");
+        assert_eq!(code_span("x`y``z.go"), "```x`y``z.go```");
+        assert_eq!(code_span("`q.go"), "`` `q.go ``");
+        assert_eq!(code_span(" s.go"), "`  s.go `");
+        let review = vec![changed("<a&b>.go", leaves(FOLD_LINES + 1))];
+        assert!(render(&review).contains("<code>&lt;a&amp;b&gt;.go</code>"));
     }
 }

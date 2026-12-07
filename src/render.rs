@@ -11,7 +11,18 @@
 
 use std::io::{self, Write};
 
-use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Tier};
+use crate::git::RefRange;
+
+/// What a review compared and how, decided at the composition root
+/// and handed to the frontends that report it.
+pub(crate) struct ReviewMeta<'a> {
+    /// The absolem release that produced the review.
+    pub(crate) absolem: &'a str,
+    pub(crate) range: &'a RefRange,
+    pub(crate) tier: Tier,
+    pub(crate) coverage: Coverage,
+}
 
 pub(crate) fn render_review(
     out: &mut impl Write,
@@ -58,6 +69,30 @@ pub(crate) fn empty_note(coverage: Coverage) -> String {
         }
         Coverage { .. } => "No structural changes — the API surface is untouched.".to_owned(),
     }
+}
+
+/// The review's one-line summary, `5 files · +12 ~3 -4`, shared by the
+/// frontends' titles. A deleted file's items are tallied as removed.
+pub(crate) fn summarize(review: &[FileChange]) -> String {
+    let (mut added, mut modified, mut removed) = (0usize, 0usize, 0usize);
+    let mut tally = |view: &ItemView| match view.status {
+        ItemStatus::Added => added += 1,
+        ItemStatus::Modified { .. } => modified += 1,
+        ItemStatus::Removed => removed += 1,
+        ItemStatus::Unchanged => {}
+    };
+    for file in review {
+        let (FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset)) = &file.kind;
+        for block in &changeset.blocks {
+            tally(block);
+            for member in &block.members {
+                tally(member);
+            }
+        }
+    }
+    let files = review.len();
+    let plural = if files == 1 { "file" } else { "files" };
+    format!("{files} {plural} · +{added} ~{modified} -{removed}")
 }
 
 fn render_blocks(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
