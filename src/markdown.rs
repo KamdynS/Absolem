@@ -47,9 +47,9 @@ pub(crate) fn render_markdown(
 fn render_fence(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
     writeln!(out, "```diff")?;
     let mut prev_was_composite = false;
-    for block in &changeset.blocks {
+    for (i, block) in changeset.blocks.iter().enumerate() {
         let composite = !block.members.is_empty();
-        if composite || prev_was_composite {
+        if i > 0 && (composite || prev_was_composite) {
             writeln!(out)?;
         }
         render_row(out, block, "")?;
@@ -211,6 +211,17 @@ mod tests {
                 "```\n",
             )
         );
+    }
+
+    #[test]
+    fn fence_opening_on_a_composite_has_no_blank_line() {
+        let block = ItemView {
+            status: ItemStatus::Unchanged,
+            item: item("T", "type T struct"),
+            members: vec![leaf(ItemStatus::Added, "T.X", "X int")],
+        };
+        let review = vec![changed("t.go", vec![block])];
+        assert!(render(&review).contains("```diff\n  type T struct\n+   X int\n```\n"));
     }
 
     #[test]
