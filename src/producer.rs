@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use tree_sitter::{Parser, Tree};
+
 use crate::surface::Surface;
 
 pub(crate) mod go;
@@ -16,6 +18,20 @@ pub(crate) enum ProducerError {
     LanguageLoad(#[from] tree_sitter::LanguageError),
     #[error("tree-sitter returned no tree")]
     NoTree,
+    #[error("tree-sitter could not parse the file")]
+    Parse,
+}
+
+/// Parses `source`, rejecting a tree that carries syntax errors. A tree
+/// with `ERROR` or missing nodes yields a surface with gaps a diff cannot
+/// tell from removals, so the file is reported as unparseable instead of
+/// being trusted.
+pub(crate) fn parse_clean(parser: &mut Parser, source: &str) -> Result<Tree, ProducerError> {
+    let tree = parser.parse(source, None).ok_or(ProducerError::NoTree)?;
+    if tree.root_node().has_error() {
+        return Err(ProducerError::Parse);
+    }
+    Ok(tree)
 }
 
 /// A syntactic producer for one language: parses source at a path into the

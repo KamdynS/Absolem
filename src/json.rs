@@ -25,7 +25,12 @@ pub(crate) fn render_json(
     review: &[FileChange],
     meta: &ReviewMeta<'_>,
 ) -> io::Result<()> {
-    let files: Vec<Value> = review.iter().map(file_json).collect();
+    let files: Vec<Value> = review.iter().filter_map(file_json).collect();
+    let unparseable: Vec<String> = review
+        .iter()
+        .filter(|file| matches!(&file.kind, FileChangeKind::Unparseable))
+        .map(|file| file.path.display().to_string())
+        .collect();
     let doc = json!({
         "version": SCHEMA_VERSION,
         "absolem": meta.absolem,
@@ -33,6 +38,7 @@ pub(crate) fn render_json(
         "range": range_json(meta.range),
         "analyzed": meta.coverage.analyzed,
         "skipped": meta.coverage.skipped,
+        "unparseable": unparseable,
         "files": files,
     });
     serde_json::to_writer(&mut *out, &doc).map_err(io::Error::other)?;
@@ -52,17 +58,20 @@ fn range_json(range: &RefRange) -> Value {
     json!({ "base": range.base, "head": head, "mode": mode })
 }
 
-fn file_json(file: &FileChange) -> Value {
+/// An unparseable file has no `ChangeSet` to serialize, so it is named in
+/// the document's `unparseable` list instead of `files`.
+fn file_json(file: &FileChange) -> Option<Value> {
     let (status, changeset) = match &file.kind {
         FileChangeKind::Deleted(changeset) => ("deleted", changeset),
         FileChangeKind::Changed(changeset) => ("changed", changeset),
+        FileChangeKind::Unparseable => return None,
     };
     let items: Vec<Value> = changeset.blocks.iter().map(view_json).collect();
-    json!({
+    Some(json!({
         "path": file.path.display().to_string(),
         "status": status,
         "items": items,
-    })
+    }))
 }
 
 /// The item's path is omitted: it always equals the enclosing file
@@ -140,6 +149,7 @@ mod tests {
         let coverage = Coverage {
             analyzed: review.len(),
             skipped: 0,
+            unparseable: 0,
         };
         render_with(review, &head, coverage)
     }
@@ -153,6 +163,7 @@ mod tests {
             "range": { "base": "origin/main", "head": "HEAD", "mode": "..." },
             "analyzed": analyzed,
             "skipped": 0,
+            "unparseable": [],
             "files": files,
         })
     }
@@ -168,10 +179,12 @@ mod tests {
         let nothing_analyzed = Coverage {
             analyzed: 0,
             skipped: 4,
+            unparseable: 0,
         };
         let untouched = Coverage {
             analyzed: 2,
             skipped: 4,
+            unparseable: 0,
         };
         let doc = render_with(&[], &head, nothing_analyzed);
         assert_eq!((&doc["analyzed"], &doc["skipped"]), (&json!(0), &json!(4)));
@@ -310,6 +323,33 @@ mod tests {
                     }],
                 }]),
             )
+        );
+    }
+
+    #[test]
+    fn unparseable_files_are_named_and_kept_out_of_files() {
+        let head = range(Rev::Ref("HEAD".into()), DiffMode::MergeBase);
+        let coverage = Coverage {
+            analyzed: 0,
+            skipped: 0,
+            unparseable: 1,
+        };
+        let review = vec![FileChange {
+            path: PathBuf::from("broken.go"),
+            kind: FileChangeKind::Unparseable,
+        }];
+        assert_eq!(
+            render_with(&review, &head, coverage),
+            json!({
+                "version": 3,
+                "absolem": "9.9.9",
+                "tier": "syntactic",
+                "range": { "base": "origin/main", "head": "HEAD", "mode": "..." },
+                "analyzed": 0,
+                "skipped": 0,
+                "unparseable": ["broken.go"],
+                "files": [],
+            })
         );
     }
 }

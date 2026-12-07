@@ -33,7 +33,7 @@ use crate::core::{
     Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex,
 };
 use crate::item::{ItemId, Line as SourceLine};
-use crate::render::summarize;
+use crate::render::{UNPARSEABLE_NOTE, summarize};
 
 /// The authority to open the user's editor at a location. The TUI can
 /// spawn a process no other way: only the composition root constructs
@@ -1036,6 +1036,20 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
                 );
                 changeset
             }
+            FileChangeKind::Unparseable => {
+                b.stop(
+                    Line::from(format!("UNPARSEABLE {}", file.path.display()))
+                        .yellow()
+                        .bold(),
+                    None,
+                    false,
+                    false,
+                    None,
+                );
+                b.lines
+                    .push(Line::from(format!("  {UNPARSEABLE_NOTE}")).dim());
+                continue;
+            }
         };
         let root = RowPath::default();
         let mut prev_was_composite = false;
@@ -1264,6 +1278,7 @@ mod tests {
     const ANALYZED: Coverage = Coverage {
         analyzed: 1,
         skipped: 0,
+        unparseable: 0,
     };
 
     /// `render_lines` with no expansions and an empty index.
@@ -1323,12 +1338,32 @@ mod tests {
         let coverage = Coverage {
             analyzed: 0,
             skipped: 5,
+            unparseable: 0,
         };
         let rendered = render_covering(&[], coverage);
         assert_eq!(
             text(&rendered.lines[0]),
             "No Go or Rust files changed (5 other files skipped)."
         );
+    }
+
+    #[test]
+    fn unparseable_file_is_reported_and_has_no_jump() {
+        let rendered = render(&[FileChange {
+            path: PathBuf::from("broken.go"),
+            kind: FileChangeKind::Unparseable,
+        }]);
+        let lines: Vec<String> = rendered.lines.iter().map(text).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "UNPARSEABLE broken.go",
+                "  absolem could not parse this file; its API surface is unknown",
+            ]
+        );
+        assert_eq!(rendered.stops, vec![0]);
+        assert_eq!(rendered.jumps, vec![None]);
+        assert_eq!(rendered.lines[0].style.fg, Some(Color::Yellow));
     }
 
     #[test]

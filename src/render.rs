@@ -14,6 +14,11 @@ use std::io::{self, Write};
 use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Tier};
 use crate::git::RefRange;
 
+/// What the text frontends say when a producer could not parse a changed
+/// file. A parse failure is neither a change nor an untouched surface.
+pub(crate) const UNPARSEABLE_NOTE: &str =
+    "absolem could not parse this file; its API surface is unknown";
+
 /// What a review compared and how, decided at the composition root
 /// and handed to the frontends that report it.
 pub(crate) struct ReviewMeta<'a> {
@@ -47,6 +52,10 @@ pub(crate) fn render_review(
                 writeln!(out, "{}", file.path.display())?;
                 render_blocks(out, changeset)?;
             }
+            FileChangeKind::Unparseable => {
+                writeln!(out, "UNPARSEABLE {}", file.path.display())?;
+                writeln!(out, "  {UNPARSEABLE_NOTE}")?;
+            }
         }
     }
     Ok(())
@@ -54,15 +63,30 @@ pub(crate) fn render_review(
 
 /// What an empty review means, shared by the text frontends: either no
 /// supported file changed, or some did and their API shape held still.
+/// A parse failure is an entry of its own, so an empty review rarely
+/// carries one; say so rather than vouching for a surface it never read.
 pub(crate) fn empty_note(coverage: Coverage) -> String {
+    if coverage.unparseable > 0 {
+        let plural = if coverage.unparseable == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        return format!(
+            "{} changed {plural} could not be parsed — the API surface is unknown.",
+            coverage.unparseable
+        );
+    }
     match coverage {
         Coverage {
             analyzed: 0,
             skipped: 0,
+            unparseable: 0,
         } => "No Go or Rust files changed.".to_owned(),
         Coverage {
             analyzed: 0,
             skipped,
+            unparseable: 0,
         } => {
             let plural = if skipped == 1 { "file" } else { "files" };
             format!("No Go or Rust files changed ({skipped} other {plural} skipped).")
@@ -75,6 +99,7 @@ pub(crate) fn empty_note(coverage: Coverage) -> String {
 /// frontends' titles. A deleted file's items are tallied as removed.
 pub(crate) fn summarize(review: &[FileChange]) -> String {
     let (mut added, mut modified, mut removed) = (0usize, 0usize, 0usize);
+    let mut unparseable = 0;
     let mut tally = |view: &ItemView| match view.status {
         ItemStatus::Added => added += 1,
         ItemStatus::Modified { .. } => modified += 1,
@@ -82,7 +107,11 @@ pub(crate) fn summarize(review: &[FileChange]) -> String {
         ItemStatus::Unchanged => {}
     };
     for file in review {
-        let (FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset)) = &file.kind;
+        let (FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset)) = &file.kind
+        else {
+            unparseable += 1;
+            continue;
+        };
         for block in &changeset.blocks {
             tally(block);
             for member in &block.members {
@@ -92,7 +121,12 @@ pub(crate) fn summarize(review: &[FileChange]) -> String {
     }
     let files = review.len();
     let plural = if files == 1 { "file" } else { "files" };
-    format!("{files} {plural} · +{added} ~{modified} -{removed}")
+    let summary = format!("{files} {plural} · +{added} ~{modified} -{removed}");
+    if unparseable == 0 {
+        summary
+    } else {
+        format!("{summary} · {unparseable} unparseable")
+    }
 }
 
 fn render_blocks(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
@@ -176,6 +210,7 @@ mod tests {
             Coverage {
                 analyzed: review.len().max(1),
                 skipped: 0,
+                unparseable: 0,
             },
         )
     }
@@ -199,6 +234,7 @@ mod tests {
         let only_skipped = |skipped| Coverage {
             analyzed: 0,
             skipped,
+            unparseable: 0,
         };
         assert_eq!(
             render_covering(&[], only_skipped(3)),
@@ -299,6 +335,30 @@ mod tests {
                 "  + fn g()\n",
             )
         );
+    }
+
+    #[test]
+    fn unparseable_file_is_named_not_called_untouched() {
+        let review = vec![FileChange {
+            path: PathBuf::from("broken.go"),
+            kind: FileChangeKind::Unparseable,
+        }];
+        assert_eq!(
+            render(&review),
+            "UNPARSEABLE broken.go\n  absolem could not parse this file; its API surface is unknown\n"
+        );
+    }
+
+    #[test]
+    fn summary_counts_an_unparseable_file() {
+        let review = vec![
+            changed("a.go", vec![added("A", "func A()")]),
+            FileChange {
+                path: PathBuf::from("broken.go"),
+                kind: FileChangeKind::Unparseable,
+            },
+        ];
+        assert_eq!(summarize(&review), "2 files · +1 ~0 -0 · 1 unparseable");
     }
 
     #[test]

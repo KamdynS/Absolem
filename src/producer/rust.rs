@@ -25,7 +25,7 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 use crate::item::{Item, ItemId, Kind, Line, TypeRef};
-use crate::producer::{Producer, ProducerError};
+use crate::producer::{Producer, ProducerError, parse_clean};
 use crate::surface::Surface;
 
 /// Collects the type names a declaration references — `type_identifier`
@@ -101,10 +101,7 @@ impl RustProducer {
 
 impl Producer for RustProducer {
     fn extract(&mut self, path: &Path, source: &str) -> Result<Surface, ProducerError> {
-        let tree = self
-            .parser
-            .parse(source, None)
-            .ok_or(ProducerError::NoTree)?;
+        let tree = parse_clean(&mut self.parser, source)?;
         let root = tree.root_node();
         let mut surface = Surface::new();
         let mut cursor = root.walk();
@@ -493,6 +490,15 @@ mod tests {
         let mut p = RustProducer::new().unwrap();
         let s = p.extract(&PathBuf::from("f.rs"), source).unwrap();
         s.iter().cloned().collect()
+    }
+
+    #[test]
+    fn syntax_errors_are_a_parse_failure_not_an_empty_surface() {
+        let mut p = RustProducer::new().unwrap();
+        assert!(matches!(
+            p.extract(&PathBuf::from("f.rs"), "pub fn broken( {\n"),
+            Err(ProducerError::Parse)
+        ));
     }
 
     fn only(source: &str) -> Item {
