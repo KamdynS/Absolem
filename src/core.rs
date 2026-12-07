@@ -85,7 +85,8 @@ impl ChangeSet {
 }
 
 /// One file's contribution to a review: either it was deleted outright, or
-/// its shape changed in a way worth showing. Built by the composition root
+/// its shape changed in a way worth showing. A deleted file carries its
+/// base surface diffed against nothing, so every item it held is removed. Built by the composition root
 /// and consumed by frontends — the multi-file aggregate that pairs a
 /// `ChangeSet` with the path it came from. Files whose API shape did not
 /// move are dropped before this stage, so every `FileChange` renders.
@@ -97,7 +98,7 @@ pub(crate) struct FileChange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileChangeKind {
-    Deleted,
+    Deleted(ChangeSet),
     Changed(ChangeSet),
 }
 

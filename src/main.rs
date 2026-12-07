@@ -319,13 +319,6 @@ fn build_review(
 ) -> Result<Vec<FileChange>> {
     let mut review = Vec::new();
     for file in files {
-        if file.status == ChangeStatus::Deleted {
-            review.push(FileChange {
-                path: file.path.clone(),
-                kind: FileChangeKind::Deleted,
-            });
-            continue;
-        }
         let Some(producer) = registry.for_path(&file.path) else {
             continue;
         };
@@ -341,14 +334,26 @@ fn build_review(
                 surface_at(git, producer, base_rev, &file.path, &file.path)?
             }
         };
-        let head_surface = surface_at(git, producer, head_rev, &file.path, &file.path)?;
+        // A deleted file diffs against nothing, so every item it held
+        // shows as removed — the mirror of an added file.
+        let deleted = file.status == ChangeStatus::Deleted;
+        let head_surface = if deleted {
+            Surface::new()
+        } else {
+            surface_at(git, producer, head_rev, &file.path, &file.path)?
+        };
         let changeset = diff(&base_surface, &head_surface);
-        if !changeset.is_empty() {
-            review.push(FileChange {
-                path: file.path.clone(),
-                kind: FileChangeKind::Changed(changeset),
-            });
-        }
+        let kind = if deleted {
+            FileChangeKind::Deleted(changeset)
+        } else if changeset.is_empty() {
+            continue;
+        } else {
+            FileChangeKind::Changed(changeset)
+        };
+        review.push(FileChange {
+            path: file.path.clone(),
+            kind,
+        });
     }
     Ok(review)
 }
@@ -805,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn deleted_file_prints_deleted_marker() {
+    fn deleted_file_lists_its_items_as_removed() {
         let git = FakeGit {
             files: vec![ChangedFile {
                 path: PathBuf::from("gone.go"),
@@ -817,7 +822,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        assert_eq!(render_all(&git), "DELETED gone.go\n");
+        assert_eq!(render_all(&git), "DELETED gone.go\n  - func F()\n");
     }
 
     #[test]

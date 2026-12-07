@@ -1009,8 +1009,8 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
             b.lines.push(Line::default());
         }
         b.headers.push(b.stops.len());
-        match &file.kind {
-            FileChangeKind::Deleted => {
+        let changeset = match &file.kind {
+            FileChangeKind::Deleted(changeset) => {
                 b.stop(
                     Line::from(format!("DELETED {}", file.path.display()))
                         .red()
@@ -1020,6 +1020,7 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
                     false,
                     None,
                 );
+                changeset
             }
             FileChangeKind::Changed(changeset) => {
                 b.stop(
@@ -1032,27 +1033,28 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
                     false,
                     None,
                 );
-                let root = RowPath::default();
-                let mut prev_was_composite = false;
-                for block in &changeset.blocks {
-                    let composite = !block.members.is_empty();
-                    if composite || prev_was_composite {
-                        b.lines.push(Line::default());
-                    }
-                    b.item_row(block, 2, &root, ctx);
-                    for member in &block.members {
-                        b.item_row(member, 6, &root, ctx);
-                    }
-                    prev_was_composite = composite;
-                }
+                changeset
             }
+        };
+        let root = RowPath::default();
+        let mut prev_was_composite = false;
+        for block in &changeset.blocks {
+            let composite = !block.members.is_empty();
+            if composite || prev_was_composite {
+                b.lines.push(Line::default());
+            }
+            b.item_row(block, 2, &root, ctx);
+            for member in &block.members {
+                b.item_row(member, 6, &root, ctx);
+            }
+            prev_was_composite = composite;
         }
     }
     b.into_rendered()
 }
 
-/// The title-bar summary: `5 files · +12 ~3 -4`, with deleted files
-/// counted among the files but not the change tallies.
+/// The title-bar summary: `5 files · +12 ~3 -4`, with a deleted file's
+/// items tallied as removed.
 fn summarize(review: &[FileChange]) -> String {
     let (mut added, mut modified, mut removed) = (0usize, 0usize, 0usize);
     let mut tally = |view: &ItemView| match view.status {
@@ -1062,12 +1064,11 @@ fn summarize(review: &[FileChange]) -> String {
         ItemStatus::Unchanged => {}
     };
     for file in review {
-        if let FileChangeKind::Changed(changeset) = &file.kind {
-            for block in &changeset.blocks {
-                tally(block);
-                for member in &block.members {
-                    tally(member);
-                }
+        let (FileChangeKind::Deleted(changeset) | FileChangeKind::Changed(changeset)) = &file.kind;
+        for block in &changeset.blocks {
+            tally(block);
+            for member in &block.members {
+                tally(member);
             }
         }
     }
@@ -1400,13 +1401,18 @@ mod tests {
             changed("a.go", vec![added(item("A", "func A()"))]),
             FileChange {
                 path: PathBuf::from("b.go"),
-                kind: FileChangeKind::Deleted,
+                kind: FileChangeKind::Deleted(ChangeSet {
+                    blocks: vec![removed(item("B", "func B()"))],
+                }),
             },
         ]);
         let lines: Vec<String> = rendered.lines.iter().map(text).collect();
-        assert_eq!(lines, vec!["a.go", "  + func A()", "", "DELETED b.go"]);
-        // The blank separator at index 2 is skipped; both file rows are stops.
-        assert_eq!(rendered.stops, vec![0, 1, 3]);
+        assert_eq!(
+            lines,
+            vec!["a.go", "  + func A()", "", "DELETED b.go", "  - func B()"]
+        );
+        // The blank separator at index 2 is skipped; every other row is a stop.
+        assert_eq!(rendered.stops, vec![0, 1, 3, 4]);
     }
 
     #[test]
@@ -1656,10 +1662,12 @@ mod tests {
             ),
             FileChange {
                 path: PathBuf::from("gone.go"),
-                kind: FileChangeKind::Deleted,
+                kind: FileChangeKind::Deleted(ChangeSet {
+                    blocks: vec![removed(item("D", "func D()"))],
+                }),
             },
         ];
-        assert_eq!(summarize(&review), "2 files · +1 ~1 -1");
+        assert_eq!(summarize(&review), "2 files · +1 ~1 -2");
         assert_eq!(summarize(&review[..1]), "1 file · +1 ~1 -1");
     }
 
@@ -1961,7 +1969,9 @@ mod tests {
             ),
             FileChange {
                 path: PathBuf::from("gone.go"),
-                kind: FileChangeKind::Deleted,
+                kind: FileChangeKind::Deleted(ChangeSet {
+                    blocks: vec![removed(with_lines("D", "func D()", 40))],
+                }),
             },
         ]);
         let jump = |i: usize| app.jumps[i].clone();
@@ -1979,6 +1989,7 @@ mod tests {
         // Removed items and deleted files have nowhere to go.
         assert_eq!(jump(3), None);
         assert_eq!(jump(4), None);
+        assert_eq!(jump(5), None);
     }
 
     #[test]
