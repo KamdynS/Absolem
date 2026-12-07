@@ -337,12 +337,13 @@ fn build_type_index(git: &impl GitRepo, registry: &mut Registry, head: &Rev) -> 
         return TypeIndex::default();
     };
     let supported: Vec<_> = files.into_iter().filter(|p| registry.supports(p)).collect();
+    let Ok(sources) = git.read_many(head, &supported) else {
+        return TypeIndex::default();
+    };
     let mut surfaces = Vec::new();
-    for path in &supported {
-        let Some(producer) = registry.for_path(path) else {
-            continue;
-        };
-        if let Ok(source) = git.read_at(head, path)
+    for (path, source) in supported.iter().zip(sources) {
+        if let Some(source) = source
+            && let Some(producer) = registry.for_path(path)
             && let Ok(surface) = producer.extract(path, &source)
         {
             surfaces.push(surface);
@@ -483,6 +484,10 @@ mod tests {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| GitError::UnexpectedOutput(format!("no content for {key}")))
+        }
+
+        fn read_many(&self, rev: &Rev, paths: &[PathBuf]) -> Result<Vec<Option<String>>, GitError> {
+            Ok(paths.iter().map(|p| self.read_at(rev, p).ok()).collect())
         }
 
         fn ls_files(&self, _rev: &Rev) -> Result<Vec<PathBuf>, GitError> {
