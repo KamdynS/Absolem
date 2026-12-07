@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Nothing has been released yet. Everything below is queued for `0.1.0`.
+
+## [Unreleased]
+
+### Added
+
+- Go and Rust producers at the syntactic tier: in-process tree-sitter
+  grammars, member-level extraction of struct fields, enum variants, and
+  interface or trait methods (`#1`, `#4`, `#6`).
+- Four frontends over one `ChangeSet` — interactive TUI, plain text, JSON,
+  and markdown (`#3`, `#6`).
+- Vim normal-mode navigation in the TUI: counts, `{`/`}`, `/` search with
+  `n`/`N`, `H`/`M`/`L`, and `zt`/`zz`/`zb` (`#5`).
+- `Tab` expands the types the current row references, one level per press,
+  and `gr` lists every item whose signature uses the current type (`#6`,
+  `#9`).
+- `--worktree` reviews uncommitted work, `--pr N` fetches and reviews a
+  forge PR or MR by number, and absolem runs from any directory inside the
+  repository (`#8`, `#19`).
+- A deleted file lists every item it removed, rather than only the file
+  header (`#15`).
+- `--json` schema v3, carrying review metadata alongside the change and
+  documented field by field with its compatibility promise in
+  [`docs/JSON.md`](docs/JSON.md) (`#16`).
+- `--markdown` writes a ready-to-post CI comment: a hidden marker to update
+  in place, `<details>` folding, and truncation under GitHub's
+  65,536-character limit (`#17`).
+
+### Changed
+
+- The default base is the branch `origin/HEAD` points at, falling back to a
+  local `main` or `master` without a remote; `--pr N` takes an explicit base
+  as a second argument (`#8`, `#19`).
+- The review paints at once. The type index at head is built in the
+  background, so a `Tab` pressed before it is ready waits for it instead of
+  holding back the paint (`#13`).
+
+### Fixed
+
+- Refs are validated before git sees them: a typo, or anything that looks
+  like a flag, is a plain "not a commit" error instead of an argument to git
+  (`#12`).
+- A change touching no supported file reports that, rather than vouching for
+  a surface it never looked at (`#14`).
+- The editor runs through `sh`, so `EDITOR="code -w"` works (`#18`).
+- Worktree and rename review at the git edge, caught by the end-to-end suite
+  (`#10`).

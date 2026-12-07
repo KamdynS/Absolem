@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/KamdynS/Absolem"
 repository = "https://github.com/KamdynS/Absolem"
 description = "Surface the structural shape of a change before review."
 keywords = ["code-review", "diff", "tree-sitter", "git", "cli"]
