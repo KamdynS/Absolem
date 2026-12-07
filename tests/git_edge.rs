@@ -229,6 +229,23 @@ fn defaults_to_local_main_when_there_is_no_remote() {
 }
 
 #[test]
+fn defaults_to_the_branch_origin_head_points_at() {
+    let repo = diverged_repo();
+    // A remote whose default branch is `develop`, as a clone records it:
+    // origin/main is still a fallback candidate, so it must lose.
+    repo.git(&["update-ref", "refs/remotes/origin/develop", "main"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "feature"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/develop",
+    ]);
+    let doc: serde_json::Value = serde_json::from_str(&repo.absolem(&["--json"])).unwrap();
+    assert_eq!(doc["range"]["base"], "origin/develop");
+    assert_eq!(repo.absolem(&["--plain"]), "f.go\n  + func B()\n");
+}
+
+#[test]
 fn body_only_changes_report_an_untouched_surface() {
     let repo = ScratchRepo::new();
     repo.write("f.go", "package p\n\nfunc A() int { return 1 }\n");

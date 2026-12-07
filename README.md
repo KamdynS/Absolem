@@ -14,7 +14,7 @@ are. The name nods to Alice's caterpillar.
 ## Usage
 
 ```sh
-absolem                    # review origin/main...HEAD in the TUI
+absolem                    # review origin/HEAD's branch...HEAD in the TUI
 absolem main..v2.0         # any range; .. and ... keep git semantics
 absolem release            # bare base, head defaults to HEAD
 absolem --worktree         # your uncommitted work, untracked files included

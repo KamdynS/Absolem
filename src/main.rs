@@ -95,7 +95,9 @@ struct Cli {
     /// What to review: `base..head`, `base...head`, or a bare `base`
     /// (head defaults to HEAD). A bare base and `...` diff against the
     /// merge base, matching what forges show on a PR; `..` diffs the two
-    /// trees directly. Defaults to origin/main (or origin/master)...HEAD.
+    /// trees directly. The default base is the branch origin/HEAD points
+    /// at, else the first of origin/main, origin/master, main, master
+    /// that exists.
     range: Option<String>,
 
     /// Review the working tree — uncommitted changes and untracked
@@ -468,11 +470,24 @@ fn parse_range(raw: &str) -> (Option<&str>, Option<&str>, DiffMode) {
     (side(base), side(head), mode)
 }
 
-/// The remote default branch when one exists, the local one otherwise —
-/// a repo with no remote is still reviewable.
+/// Fallbacks when origin/HEAD is unset or dangling: the remote default
+/// branch when one exists, the local one otherwise — a repo with no
+/// remote is still reviewable.
 const DEFAULT_BASES: &[&str] = &["origin/main", "origin/master", "main", "master"];
 
+/// origin/HEAD names the remote's real default branch (`develop`,
+/// `trunk`, …), so it wins over guessing by name.
 fn resolve_base(git: &impl GitRepo) -> Result<String> {
+    let origin_head = git
+        .origin_head()
+        .context("git symbolic-ref origin/HEAD failed")?;
+    if let Some(branch) = origin_head
+        && git
+            .ref_exists(&branch)
+            .with_context(|| format!("git rev-parse {branch} failed"))?
+    {
+        return Ok(branch);
+    }
     for candidate in DEFAULT_BASES {
         if git
             .ref_exists(candidate)
@@ -483,7 +498,7 @@ fn resolve_base(git: &impl GitRepo) -> Result<String> {
     }
     ensure_has_commits(git)?;
     Err(anyhow!(
-        "no default base found (tried {}); pass one explicitly, e.g. `absolem <base>`",
+        "no default base found (tried origin/HEAD, {}); pass one explicitly, e.g. `absolem <base>`",
         DEFAULT_BASES.join(", ")
     ))
 }
@@ -503,6 +518,9 @@ mod tests {
         main_exists: bool,
         master_exists: bool,
         local_main_exists: bool,
+        /// Where origin/HEAD points; the target resolves only if listed
+        /// in `refs`.
+        origin_head: Option<&'static str>,
         /// Refs that resolve besides the default-base candidates.
         refs: &'static [&'static str],
         no_commits: bool,
@@ -520,6 +538,10 @@ mod tests {
                 "HEAD" => !self.no_commits,
                 other => self.refs.contains(&other),
             })
+        }
+
+        fn origin_head(&self) -> Result<Option<String>, GitError> {
+            Ok(self.origin_head.map(str::to_owned))
         }
 
         fn changed_files(&self, _range: &RefRange) -> Result<Vec<ChangedFile>, GitError> {
@@ -808,6 +830,27 @@ mod tests {
         );
         // An explicit head cannot be combined with --worktree.
         assert!(resolve_range(&git, Some("main..feature"), true).is_err());
+    }
+
+    #[test]
+    fn prefers_origin_head_over_the_named_fallbacks() {
+        let git = FakeGit {
+            origin_head: Some("origin/develop"),
+            refs: &["origin/develop"],
+            main_exists: true,
+            ..FakeGit::default()
+        };
+        assert_eq!(resolve_base(&git).unwrap(), "origin/develop");
+    }
+
+    #[test]
+    fn a_dangling_origin_head_falls_back_to_origin_main() {
+        let git = FakeGit {
+            origin_head: Some("origin/deleted"),
+            main_exists: true,
+            ..FakeGit::default()
+        };
+        assert_eq!(resolve_base(&git).unwrap(), "origin/main");
     }
 
     #[test]
