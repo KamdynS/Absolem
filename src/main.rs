@@ -254,13 +254,8 @@ fn run(cli: &Cli) -> Result<()> {
                 );
                 let _ = index_tx.send(index);
             });
-            tui::run(
-                &review,
-                coverage,
-                index_rx,
-                &RealEditor::from_env(repo_root),
-            )
-            .context("interactive view failed")?;
+            tui::run(&review, &meta, index_rx, &RealEditor::from_env(repo_root))
+                .context("interactive view failed")?;
         }
     }
 

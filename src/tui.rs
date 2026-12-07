@@ -25,15 +25,16 @@ use std::time::Duration;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::core::{
     Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex,
 };
 use crate::item::{ItemId, Line as SourceLine};
-use crate::render::{UNPARSEABLE_NOTE, summarize};
+use crate::render::{ReviewMeta, UNPARSEABLE_NOTE, summarize};
 
 /// The authority to open the user's editor at a location. The TUI can
 /// spawn a process no other way: only the composition root constructs
@@ -140,11 +141,13 @@ enum ViewSpot {
 }
 
 /// Which keymap is live. `Normal` decodes motions; `Search` accumulates a
-/// query in the bottom border until `Enter` commits or `Esc` cancels.
+/// query in the bottom border until `Enter` commits or `Esc` cancels;
+/// `Help` shows the full key table and swallows every key but its own.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
     Search,
+    Help,
 }
 
 /// The pending state between keystrokes: a half-typed count and whether a
@@ -276,13 +279,21 @@ struct App {
     matches: Vec<usize>,
     /// The title-bar summary: file and change counts.
     summary: String,
+    /// What the review compared, already spelled for display — the
+    /// worktree case reads as `main...worktree`.
+    range: String,
     cursor: usize,
     scroll: u16,
     viewport_height: u16,
 }
 
 impl App {
-    fn new(review: &[FileChange], coverage: Coverage, index: TypeIndex) -> Self {
+    fn new(
+        review: &[FileChange],
+        coverage: Coverage,
+        range: impl Into<String>,
+        index: TypeIndex,
+    ) -> Self {
         let mut app = Self {
             review: review.to_vec(),
             coverage,
@@ -299,6 +310,7 @@ impl App {
             headers: Vec::new(),
             matches: Vec::new(),
             summary: summarize(review),
+            range: range.into(),
             cursor: 0,
             scroll: 0,
             viewport_height: 0,
@@ -493,6 +505,17 @@ impl App {
             self.scroll = line.saturating_sub(self.viewport_height).saturating_add(1);
         }
         self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    /// The title bar: the review's counts, then what they were counted
+    /// against. The range is dimmed — it frames the review rather than
+    /// telling the reviewer anything to act on.
+    fn title(&self) -> Line<'static> {
+        Line::from(vec![
+            Span::raw(format!(" absolem · {} · ", self.summary)),
+            Span::raw(self.range.clone()).dim(),
+            Span::raw(" "),
+        ])
     }
 
     /// The first and last stop indices currently visible in the viewport.
@@ -1073,11 +1096,16 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
 /// pumps key events, and restores the terminal on the way out.
 pub(crate) fn run(
     review: &[FileChange],
-    coverage: Coverage,
+    meta: &ReviewMeta<'_>,
     index: Receiver<TypeIndex>,
     editor: &impl EditorLauncher,
 ) -> io::Result<()> {
-    let mut app = App::new(review, coverage, TypeIndex::default());
+    let mut app = App::new(
+        review,
+        meta.coverage,
+        meta.range.to_string(),
+        TypeIndex::default(),
+    );
     app.pending_index = Some(index);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, editor);
@@ -1087,8 +1115,94 @@ pub(crate) fn run(
 
 const INDEX_POLL: Duration = Duration::from_millis(50);
 
-const HELP: &str =
-    " j/k move · {/} files · / search · n/N matches · ⇥ expand · gr references · ↵ edit · q quit ";
+const HELP: &str = " j/k move · {/} files · / search · n/N matches · ⇥ expand · gr references · ↵ edit · ? help · q quit ";
+
+/// The full keymap `?` unfolds: a key or key group and what it does, in
+/// the same order and vocabulary as the footer above.
+const KEYMAP: &[(&str, &str)] = &[
+    ("j / k", "down / up"),
+    ("ctrl-d / ctrl-u", "half page down / up"),
+    ("ctrl-f / ctrl-b", "page down / up"),
+    ("gg / G", "first / last item (5G: the fifth)"),
+    ("H / M / L", "move the cursor within the view"),
+    (
+        "zt / zz / zb",
+        "scroll the row to the top / middle / bottom",
+    ),
+    ("{ / }", "previous / next file"),
+    ("/", "search"),
+    ("n / N", "next / previous match"),
+    ("tab", "expand or collapse the types a row references"),
+    ("gr", "show or hide what references the row"),
+    ("enter", "open the row in $EDITOR"),
+    ("?", "this help"),
+    ("q / esc", "quit"),
+];
+
+/// The keymap as display lines: keys left, descriptions right and
+/// dimmed, aligned on a column wide enough for the longest key group.
+fn help_lines() -> Vec<Line<'static>> {
+    let width = KEYMAP
+        .iter()
+        .map(|(keys, _)| keys.chars().count())
+        .max()
+        .unwrap_or(0);
+    KEYMAP
+        .iter()
+        .map(|(keys, does)| {
+            Line::from(vec![
+                Span::raw(format!(" {keys:<width$}   ")),
+                Span::raw(format!("{does} ")).dim(),
+            ])
+        })
+        .collect()
+}
+
+/// A `width`×`height` rect centered in `area`, shrunk to whatever fits
+/// when the terminal is smaller than that. At 1×1 nothing but the rect's
+/// own degenerate frame survives, which is the point: the pane behind it
+/// must still draw.
+fn overlay_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Draws the key table over the pane. Sized to its content, cleared
+/// underneath so the rows behind it do not bleed through, and clamped to
+/// the terminal by `overlay_rect` — a terminal too small to hold it shows
+/// the rows that fit rather than nothing.
+fn draw_help(frame: &mut ratatui::Frame<'_>) {
+    let lines = help_lines();
+    let width = lines
+        .iter()
+        .map(|line| line_text(line).chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = u16::try_from(width).unwrap_or(u16::MAX).saturating_add(2);
+    let height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let area = overlay_rect(frame.area(), width, height);
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" keys ")
+        .title_bottom(Line::from(" ? · esc · q close ").right_aligned());
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Whether a keypress dismisses the help overlay: its own three keys,
+/// and nothing else — the overlay swallows the rest, so no motion fires
+/// behind it.
+const fn dismisses_help(code: KeyCode, ctrl: bool) -> bool {
+    !ctrl && matches!(code, KeyCode::Char('?' | 'q') | KeyCode::Esc)
+}
 
 fn event_loop(
     terminal: &mut DefaultTerminal,
@@ -1100,18 +1214,18 @@ fn event_loop(
     let mut query = String::new();
     let mut notice: Option<String> = None;
     loop {
-        let footer = if mode == Mode::Search {
-            format!(" /{query} ")
-        } else {
-            notice.take().unwrap_or_else(|| HELP.to_owned())
+        let footer = match mode {
+            Mode::Search => format!(" /{query} "),
+            _ => notice.take().unwrap_or_else(|| HELP.to_owned()),
         };
-        terminal.draw(|frame| draw(frame, app, &footer))?;
+        let help = mode == Mode::Help;
+        terminal.draw(|frame| draw(frame, app, &footer, help))?;
         // While the index builds, idle time checks for it and repaints
         // once it lands, so the rows it makes expandable show at once.
         while app.pending_index.is_some() && !event::poll(INDEX_POLL)? {
             app.take_index(false);
             if app.pending_index.is_none() {
-                terminal.draw(|frame| draw(frame, app, &footer))?;
+                terminal.draw(|frame| draw(frame, app, &footer, help))?;
             }
         }
         let Event::Key(key) = event::read()? else {
@@ -1122,6 +1236,11 @@ fn event_loop(
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match mode {
+            Mode::Help => {
+                if dismisses_help(key.code, ctrl) {
+                    mode = Mode::Normal;
+                }
+            }
             Mode::Search => match key.code {
                 KeyCode::Esc => {
                     mode = Mode::Normal;
@@ -1138,7 +1257,12 @@ fn event_loop(
                 _ => {}
             },
             Mode::Normal => {
-                if !ctrl && key.code == KeyCode::Char('/') {
+                if !ctrl && key.code == KeyCode::Char('?') {
+                    // A half-typed count or `g` belongs to the pane, not
+                    // to the overlay: start over once it is open.
+                    mode = Mode::Help;
+                    input = InputState::default();
+                } else if !ctrl && key.code == KeyCode::Char('/') {
                     mode = Mode::Search;
                     query.clear();
                 } else if let Some(motion) = input.feed(key.code, ctrl) {
@@ -1178,15 +1302,16 @@ fn open_in_editor(
     Ok(opened.err().map(|e| format!(" editor failed: {e} ")))
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App, footer: &str) {
+fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App, footer: &str, help: bool) {
     let position = if app.stops.is_empty() {
         String::new()
     } else {
         format!(" {}/{} ", app.cursor + 1, app.stops.len())
     };
+    let title = app.title();
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" absolem · {} ", app.summary))
+        .title(title)
         .title_bottom(footer)
         .title_bottom(Line::from(position).right_aligned());
     // Record the inner height so scroll clamping matches what's on screen,
@@ -1210,6 +1335,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App, footer: &str) {
     }
     let paragraph = Paragraph::new(lines).block(block).scroll((app.scroll, 0));
     frame.render_widget(paragraph, frame.area());
+    // The overlay goes over the pane, not in place of it: the rows stay
+    // behind it and the view does not move when it opens and closes.
+    if help {
+        draw_help(frame);
+    }
 }
 
 #[cfg(test)]
@@ -1217,6 +1347,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App, footer: &str) {
 mod tests {
     use std::path::PathBuf;
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Cell;
     use ratatui::style::Color;
 
     use super::*;
@@ -1269,9 +1402,12 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
+    /// A review compared the way `absolem main` compares it.
+    const RANGE: &str = "main...HEAD";
+
     /// `App` with an empty type index — expansion is exercised separately.
     fn app(review: &[FileChange]) -> App {
-        App::new(review, ANALYZED, TypeIndex::default())
+        App::new(review, ANALYZED, RANGE, TypeIndex::default())
     }
 
     /// A review whose one changed file was analyzed.
@@ -1684,6 +1820,131 @@ mod tests {
     }
 
     #[test]
+    fn title_names_the_counts_and_what_they_were_counted_against() {
+        let app = app(&[changed("a.go", vec![added(item("A", "func A()"))])]);
+        assert_eq!(
+            text(&app.title()),
+            " absolem · 1 file · +1 ~0 -0 · main...HEAD "
+        );
+    }
+
+    #[test]
+    fn title_spells_out_a_working_tree_review() {
+        let app = App::new(
+            &[changed("a.go", vec![added(item("A", "func A()"))])],
+            ANALYZED,
+            "origin/main...worktree",
+            TypeIndex::default(),
+        );
+        assert_eq!(
+            text(&app.title()),
+            " absolem · 1 file · +1 ~0 -0 · origin/main...worktree "
+        );
+    }
+
+    /// The whole frame as the terminal would show it, one string per row.
+    fn frame_text(app: &mut App, width: u16, height: u16, help: bool) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app, HELP, help)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width.max(1)))
+            .map(|row| row.iter().map(Cell::symbol).collect())
+            .collect()
+    }
+
+    #[test]
+    fn key_table_lines_align_descriptions_after_the_longest_keys() {
+        let lines = help_lines();
+        assert_eq!(lines.len(), KEYMAP.len());
+        let width = KEYMAP
+            .iter()
+            .map(|(keys, _)| keys.chars().count())
+            .max()
+            .unwrap();
+        for (line, (keys, does)) in lines.iter().zip(KEYMAP) {
+            let rendered = text(line);
+            assert_eq!(rendered.find(keys), Some(1), "{rendered}");
+            assert_eq!(rendered.find(does), Some(1 + width + 3), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn overlay_rect_centers_and_shrinks_to_fit() {
+        let big = Rect::new(0, 0, 120, 40);
+        assert_eq!(overlay_rect(big, 60, 16), Rect::new(30, 12, 60, 16));
+        assert_eq!(overlay_rect(big, 200, 100), big);
+        assert_eq!(
+            overlay_rect(Rect::new(0, 0, 1, 1), 60, 16),
+            big.intersection(Rect::new(0, 0, 1, 1))
+        );
+    }
+
+    #[test]
+    fn help_is_absent_until_asked_for() {
+        let mut app = three_items();
+        let rows = frame_text(&mut app, 120, 40, false);
+        let frame = rows.join("\n");
+        assert!(frame.contains(" absolem · 1 file · +3 ~0 -0 · main...HEAD "));
+        assert!(frame.contains("j/k move"));
+        // The footer is the only place the key is named; the table is not up.
+        assert!(HELP.contains("? help"));
+        assert!(!frame.contains("this help"));
+        assert!(!frame.contains("expand or collapse"));
+    }
+
+    #[test]
+    fn help_overlay_lays_the_key_table_over_the_intact_pane() {
+        let mut app = three_items();
+        let rows = frame_text(&mut app, 120, 40, true);
+        let frame = rows.join("\n");
+        assert!(frame.contains("keys"));
+        assert!(frame.contains("expand or collapse the types a row references"));
+        assert!(frame.contains("q / esc"));
+        assert!(frame.contains("? · esc · q close"));
+        // Drawn over the pane, not instead of it: the rows behind stay put.
+        assert!(rows.iter().any(|row| row.contains("a.go")));
+        assert!(rows.iter().any(|row| row.contains("func A()")));
+    }
+
+    #[test]
+    fn help_overlay_draws_on_even_a_one_cell_terminal() {
+        for (width, height) in [(1, 1), (2, 2), (8, 3), (20, 5), (60, 8)] {
+            let mut app = three_items();
+            assert_eq!(
+                frame_text(&mut app, width, height, true).len(),
+                usize::from(height)
+            );
+        }
+    }
+
+    #[test]
+    fn help_swallows_every_key_but_its_own_three() {
+        assert!(dismisses_help(KeyCode::Char('?'), false));
+        assert!(dismisses_help(KeyCode::Char('q'), false));
+        assert!(dismisses_help(KeyCode::Esc, false));
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('G'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+        ] {
+            assert!(!dismisses_help(code, false), "{code:?}");
+        }
+        // Ctrl-Q is not the quit key the overlay honors.
+        assert!(!dismisses_help(KeyCode::Char('q'), true));
+    }
+
+    #[test]
+    fn question_mark_is_no_motion_so_a_closed_overlay_steals_nothing() {
+        let mut input = InputState::default();
+        assert_eq!(input.feed(KeyCode::Char('?'), false), None);
+        assert_eq!(input.feed(KeyCode::Char('j'), false), Some(Motion::Down(1)));
+    }
+
+    #[test]
     fn input_decodes_enter_as_open() {
         let mut input = InputState::default();
         assert_eq!(input.feed(KeyCode::Enter, false), Some(Motion::Open));
@@ -1761,7 +2022,12 @@ mod tests {
 
         let mut connect = item("Connect", "func Connect() *Client");
         connect.refs = vec![crate::item::TypeRef("Client".into())];
-        App::new(&[changed("a.go", vec![added(connect)])], ANALYZED, index)
+        App::new(
+            &[changed("a.go", vec![added(connect)])],
+            ANALYZED,
+            RANGE,
+            index,
+        )
     }
 
     #[test]
@@ -1861,7 +2127,7 @@ mod tests {
 
         let mut f = item("Walk", "func Walk(n Node)");
         f.refs = vec![crate::item::TypeRef("Node".into())];
-        let mut app = App::new(&[changed("a.go", vec![added(f)])], ANALYZED, index);
+        let mut app = App::new(&[changed("a.go", vec![added(f)])], ANALYZED, RANGE, index);
         app.viewport_height = 30;
 
         // Expand the review row: Node's definition unfolds.
@@ -1923,6 +2189,7 @@ mod tests {
                 vec![modified(item("Client", "type Client struct"), client)],
             )],
             ANALYZED,
+            RANGE,
             index,
         );
         app.viewport_height = 20;
