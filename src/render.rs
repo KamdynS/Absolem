@@ -12,13 +12,17 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::core::{ChangeSet, FileChange, FileChangeKind, ItemStatus, ItemView};
+use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
 
-pub(crate) fn render_review(out: &mut impl Write, review: &[FileChange]) -> io::Result<()> {
-    // An empty review is a finding, not a failure: the change touched
-    // no API surface. Say so rather than printing nothing.
+pub(crate) fn render_review(
+    out: &mut impl Write,
+    review: &[FileChange],
+    coverage: Coverage,
+) -> io::Result<()> {
+    // An empty review is a finding, not a failure. Say which one rather
+    // than printing nothing.
     if review.is_empty() {
-        return writeln!(out, "No structural changes — the API surface is untouched.");
+        return writeln!(out, "{}", empty_note(coverage));
     }
     for (i, file) in review.iter().enumerate() {
         if i > 0 {
@@ -30,6 +34,25 @@ pub(crate) fn render_review(out: &mut impl Write, review: &[FileChange]) -> io::
         }
     }
     Ok(())
+}
+
+/// What an empty review means, shared by the text frontends: either no
+/// supported file changed, or some did and their API shape held still.
+pub(crate) fn empty_note(coverage: Coverage) -> String {
+    match coverage {
+        Coverage {
+            analyzed: 0,
+            skipped: 0,
+        } => "No Go or Rust files changed.".to_owned(),
+        Coverage {
+            analyzed: 0,
+            skipped,
+        } => {
+            let plural = if skipped == 1 { "file" } else { "files" };
+            format!("No Go or Rust files changed ({skipped} other {plural} skipped).")
+        }
+        Coverage { .. } => "No structural changes — the API surface is untouched.".to_owned(),
+    }
 }
 
 fn render_deleted(out: &mut impl Write, path: &Path) -> io::Result<()> {
@@ -113,8 +136,18 @@ mod tests {
     }
 
     fn render(review: &[FileChange]) -> String {
+        render_covering(
+            review,
+            Coverage {
+                analyzed: review.len().max(1),
+                skipped: 0,
+            },
+        )
+    }
+
+    fn render_covering(review: &[FileChange], coverage: Coverage) -> String {
         let mut buf = Vec::new();
-        render_review(&mut buf, review).unwrap();
+        render_review(&mut buf, review, coverage).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -123,6 +156,26 @@ mod tests {
         assert_eq!(
             render(&[]),
             "No structural changes — the API surface is untouched.\n"
+        );
+    }
+
+    #[test]
+    fn empty_review_with_nothing_analyzed_counts_the_skipped_files() {
+        let only_skipped = |skipped| Coverage {
+            analyzed: 0,
+            skipped,
+        };
+        assert_eq!(
+            render_covering(&[], only_skipped(3)),
+            "No Go or Rust files changed (3 other files skipped).\n"
+        );
+        assert_eq!(
+            render_covering(&[], only_skipped(1)),
+            "No Go or Rust files changed (1 other file skipped).\n"
+        );
+        assert_eq!(
+            render_covering(&[], only_skipped(0)),
+            "No Go or Rust files changed.\n"
         );
     }
 

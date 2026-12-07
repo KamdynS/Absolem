@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 
-use crate::core::{FileChange, FileChangeKind, TypeIndex, diff};
+use crate::core::{Coverage, FileChange, FileChangeKind, TypeIndex, diff};
 use crate::git::{ChangeStatus, ChangedFile, DiffMode, GitError, GitRepo, RealGit, RefRange, Rev};
 use crate::item::Line;
 use crate::producer::{Producer, ProducerError, Registry};
@@ -179,10 +179,7 @@ fn run(cli: &Cli) -> Result<()> {
         .with_context(|| format!("git diff {range} failed"))?;
 
     let mut registry = Registry::with_defaults().context("failed to initialize parsers")?;
-    let source_files: Vec<_> = changed
-        .into_iter()
-        .filter(|f| registry.supports(&f.path))
-        .collect();
+    let (source_files, coverage) = split_supported(&registry, changed);
 
     let review = build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
 
@@ -190,17 +187,17 @@ fn run(cli: &Cli) -> Result<()> {
         OutputMode::Plain => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            render::render_review(&mut out, &review)?;
+            render::render_review(&mut out, &review, coverage)?;
         }
         OutputMode::Json => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            json::render_json(&mut out, &review)?;
+            json::render_json(&mut out, &review, coverage)?;
         }
         OutputMode::Markdown => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            markdown::render_markdown(&mut out, &review)?;
+            markdown::render_markdown(&mut out, &review, coverage)?;
         }
         OutputMode::Interactive => {
             // The review paints first; the index lands while it is open.
@@ -214,12 +211,30 @@ fn run(cli: &Cli) -> Result<()> {
                 );
                 let _ = index_tx.send(index);
             });
-            tui::run(&review, index_rx, &RealEditor::from_env(repo_root))
-                .context("interactive view failed")?;
+            tui::run(
+                &review,
+                coverage,
+                index_rx,
+                &RealEditor::from_env(repo_root),
+            )
+            .context("interactive view failed")?;
         }
     }
 
     Ok(())
+}
+
+/// Keeps the changed files a producer supports, counting the rest so an
+/// empty review can say whether anything was analyzed at all.
+fn split_supported(registry: &Registry, changed: Vec<ChangedFile>) -> (Vec<ChangedFile>, Coverage) {
+    let (supported, skipped): (Vec<_>, Vec<_>) = changed
+        .into_iter()
+        .partition(|f| registry.supports(&f.path));
+    let coverage = Coverage {
+        analyzed: supported.len(),
+        skipped: skipped.len(),
+    };
+    (supported, coverage)
 }
 
 /// Three-dot reviews compare against the merge base, so base content
@@ -511,16 +526,17 @@ mod tests {
 
     fn render_all(git: &FakeGit) -> String {
         let mut registry = Registry::with_defaults().unwrap();
+        let (files, coverage) = split_supported(&registry, git.files.clone());
         let review = build_review(
             git,
             &mut registry,
             &Rev::Ref("origin/main".into()),
             &Rev::Ref("HEAD".into()),
-            &git.files,
+            &files,
         )
         .unwrap();
         let mut buf: Vec<u8> = Vec::new();
-        render::render_review(&mut buf, &review).unwrap();
+        render::render_review(&mut buf, &review, coverage).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -826,6 +842,40 @@ mod tests {
         assert_eq!(
             render_all(&git),
             "f.go\n  ~ func F(x int)\n      was: func F()\n  + func H()\n"
+        );
+    }
+
+    #[test]
+    fn unsupported_files_are_counted_as_skipped() {
+        let registry = Registry::with_defaults().unwrap();
+        let changed = ["README.md", "f.go", "lib.rs", "tool.py"].map(|path| ChangedFile {
+            path: PathBuf::from(path),
+            status: ChangeStatus::Modified,
+        });
+        let (supported, coverage) = split_supported(&registry, changed.to_vec());
+        let paths: Vec<_> = supported.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("f.go"), Path::new("lib.rs")]);
+        assert_eq!(
+            coverage,
+            Coverage {
+                analyzed: 2,
+                skipped: 2
+            }
+        );
+    }
+
+    #[test]
+    fn unsupported_only_change_says_nothing_was_analyzed() {
+        let git = FakeGit {
+            files: vec![ChangedFile {
+                path: PathBuf::from("README.md"),
+                status: ChangeStatus::Modified,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            render_all(&git),
+            "No Go or Rust files changed (1 other file skipped).\n"
         );
     }
 

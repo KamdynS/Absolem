@@ -101,6 +101,15 @@ pub(crate) enum FileChangeKind {
     Changed(ChangeSet),
 }
 
+/// How much of a change the review covers: changed files a producer
+/// analyzed, and changed files skipped because none supports them. Lets
+/// an empty review tell "nothing to analyze" from "surface untouched".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Coverage {
+    pub(crate) analyzed: usize,
+    pub(crate) skipped: usize,
+}
+
 /// A resolved type reference: the definition chosen, and how contested
 /// its name is. `candidates` of one means the name is unambiguous;
 /// anything higher means resolution had to guess and frontends should
