@@ -142,6 +142,10 @@ Landed so far:
   signature mentions; a head-wide index resolves them by name, and the
   TUI expands a row's referenced types inline. Semantic tiers upgrade
   the same edges to real resolution.
+- Go's semantic tier, first slice: the JSON frontend resolves `TypeRef`
+  edges through the user's `gopls`, over a scratch checkout of each ref,
+  and reports the tier it actually reached — `semantic` only when every
+  edge in the review resolved. Navigation on resolved edges is next.
 - Member-level grouping with context: a changed composite renders whole,
   unchanged members dimmed, so the diff reads like the type it changed;
   a removed composite carries its members as removed rows, one level
@@ -159,8 +163,8 @@ Landed so far:
 
 Next:
 
-- Go goes semantic via gopls: resolved `TypeRef` edges, real
-  jump-to-definition / find-references from the TUI.
+- Navigation on resolved edges: real go-to-definition and
+  find-references from the TUI, instead of the name-matched index.
 - The Neovim plugin consuming the JSON IR.
 - Wire the markdown frontend into an actual CI pipeline.
 
