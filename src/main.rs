@@ -183,6 +183,12 @@ fn run(cli: &Cli) -> Result<()> {
 
     let review = build_review(&git, &mut registry, &base_rev, &range.head, &source_files)?;
 
+    let meta = render::ReviewMeta {
+        absolem: env!("CARGO_PKG_VERSION"),
+        range: &range,
+        tier: Tier::Syntactic,
+        coverage,
+    };
     match cli.output_mode() {
         OutputMode::Plain => {
             let stdout = std::io::stdout();
@@ -192,18 +198,12 @@ fn run(cli: &Cli) -> Result<()> {
         OutputMode::Json => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            let meta = render::ReviewMeta {
-                absolem: env!("CARGO_PKG_VERSION"),
-                range: &range,
-                tier: Tier::Syntactic,
-                coverage,
-            };
             json::render_json(&mut out, &review, &meta)?;
         }
         OutputMode::Markdown => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            markdown::render_markdown(&mut out, &review, coverage)?;
+            markdown::render_markdown(&mut out, &review, &meta)?;
         }
         OutputMode::Interactive => {
             // The review paints first; the index lands while it is open.
