@@ -133,11 +133,11 @@ Landed so far:
   (fields, variants, interface/trait methods), core diff, CLI wiring
   with arbitrary `base..head` ranges.
 - Three more frontends over the same ChangeSet: plain text, JSON
-  (schema-versioned — the seam the Neovim plugin will consume), and the
-  markdown CI pipeline comment.
+  (schema-versioned — the seam editor plugins and CI scripts consume),
+  and the markdown CI pipeline comment.
 - A first slice of navigation: the TUI jumps to an item in `$EDITOR` at
-  its head-side line. Editor launch is a capability; no language server
-  yet.
+  its head-side line. Editor launch is a capability; the reference graph
+  below now drives that navigation too.
 - Displayed-tier `TypeRef`s: producers collect the type names each
   signature mentions; a head-wide index resolves them by name, and the
   TUI expands a row's referenced types inline. Semantic tiers upgrade
@@ -170,7 +170,6 @@ Landed so far:
 
 Next:
 
-- The Neovim plugin consuming the JSON IR.
 - Wire the markdown frontend into an actual CI pipeline.
 
 If something forces the producer / core / frontend boundary to leak, or

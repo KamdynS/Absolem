@@ -91,7 +91,7 @@ that key on `kind` and `name` — the stable identity — are unaffected.
 ```json
 {
   "version": 3,
-  "absolem": "0.1.0",
+  "absolem": "0.2.0",
   "tier": "syntactic",
   "range": { "base": "main", "head": "HEAD", "mode": "..." },
   "analyzed": 2,
@@ -143,7 +143,7 @@ that key on `kind` and `name` — the stable identity — are unaffected.
 ```json
 {
   "version": 3,
-  "absolem": "0.1.0",
+  "absolem": "0.2.0",
   "tier": "semantic",
   "range": { "base": "main", "head": "HEAD", "mode": "..." },
   "analyzed": 1,
@@ -179,14 +179,14 @@ wrote.
 `absolem main..docs --json`, where only a text file changed:
 
 ```json
-{"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"docs","mode":".."},"analyzed":0,"skipped":1,"unparseable":[],"files":[]}
+{"version":3,"absolem":"0.2.0","tier":"syntactic","range":{"base":"main","head":"docs","mode":".."},"analyzed":0,"skipped":1,"unparseable":[],"files":[]}
 ```
 
 `absolem main --json`, where a deliberately broken `broken.go` was
 added and nothing else changed:
 
 ```json
-{"version":3,"absolem":"0.1.0","tier":"syntactic","range":{"base":"main","head":"HEAD","mode":"..."},"analyzed":0,"skipped":0,"unparseable":["broken.go"],"files":[]}
+{"version":3,"absolem":"0.2.0","tier":"syntactic","range":{"base":"main","head":"HEAD","mode":"..."},"analyzed":0,"skipped":0,"unparseable":["broken.go"],"files":[]}
 ```
 
 `absolem main --json --no-tests`, where the change added `client_test.go`
