@@ -165,6 +165,22 @@ fn worktree_review_sees_dirty_and_untracked_files() {
 }
 
 #[test]
+fn worktree_review_reads_a_non_utf8_file_lossily() {
+    let repo = ScratchRepo::new();
+    repo.write("f.go", "package p\n\nfunc A() {}\n");
+    repo.commit("base");
+    // Not valid UTF-8: committed reads decode it lossily, and the
+    // working-tree read must match rather than abort the review.
+    std::fs::write(
+        repo.dir.join("weird.go"),
+        b"package p\n\n// \xff\xfe\nfunc B() {}\n",
+    )
+    .unwrap();
+    let out = repo.absolem(&["main", "--worktree", "--plain"]);
+    assert_eq!(out, "weird.go\n  + func B()\n");
+}
+
+#[test]
 fn rename_with_a_signature_change_reviews_under_the_new_path() {
     let repo = ScratchRepo::new();
     repo.write(
