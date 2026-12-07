@@ -70,3 +70,8 @@ disallowed_methods = "warn"
 [lints.rust]
 unsafe_code        = "forbid"
 unreachable_pub    = "warn"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
