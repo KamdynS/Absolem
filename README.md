@@ -145,14 +145,24 @@ exactly the tokens that changed.
 
 `Tab` expands the types the current row references — one level per
 press: first the definition header, another `Tab` on it for its
-members, and so on down (cycles are guarded), resolved by name against
-the whole tree at head. Unfolded rows are first-class: cursor onto
-them, `Enter` to open one at its declaration. `gr` shows references —
-every item whose declaration mentions the current type unfolds as a
-jumpable list. When a name has competing definitions the header says so
-("1 of 3 definitions") rather than guessing silently. The review paints
-at once; the tree at head is indexed in the background, and a `Tab` or
-`gr` pressed before it's ready simply waits for it.
+members, and so on down (cycles are guarded). `gd` unfolds them and
+lands on the first definition. When `gopls` is on your PATH and the
+tree is a Go module, those edges are resolved through it: a definition
+row names the type the server picked, even in another package, and a
+definition outside the reviewed tree — the standard library, a
+dependency — gets a `↗` row carrying its file and line. `Enter` opens
+any of them. Without resolution (`gopls` missing, no `go.mod`, Rust)
+the rows come from the name index and say `(by name)`, and a contested
+name says how many definitions it matched.
+
+`gr` inverts the same edges: every item whose declaration resolves to
+the current type unfolds as a jumpable list, so a name that exists in
+three packages stops dragging in the other two. A reference the server
+could not place still shows up — matched by name — and its row says
+`(by name)`, so a guess never reads as a resolved edge. The review
+paints at once; the tree at head is parsed and resolved in the
+background, and a `Tab`, `gd` or `gr` pressed before it's ready simply
+waits for it.
 
 `Enter` opens the item at its line in `$VISUAL`/`$EDITOR` (strictly
 those; if neither is set, absolem tells you rather than guessing an
@@ -177,20 +187,18 @@ reported as unparseable, not as an untouched surface.
 type reference a changed item mentions is resolved to the definition it
 points to, over a scratch checkout of each ref, and the document reports
 the tier it actually reached — `semantic` only when every edge resolved.
+The TUI resolves the same way, for navigation rather than reporting.
 Without `gopls` the output is what it always was. Resolution for Rust
-(rust-analyzer) and navigation on resolved edges are direction, not yet
-code; see [`docs/DESIGN.md`](docs/DESIGN.md).
+(rust-analyzer) is direction, not yet code; see
+[`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Limitations
 
-- **Syntactic shape.** Type references are names in the TUI — `Tab` and
-  `gr` match by name, which is why competing definitions are flagged
-  rather than picked. `--json` resolves Go references through `gopls`
-  where it is installed; nothing else consumes those edges yet.
-- **Go resolution needs a module.** A Go tree without a `go.mod`, a
-  module whose dependencies were never downloaded, or a repo too large to
-  check out falls back to the displayed tier, and the document says so.
-  Rust stays displayed.
+- **Resolution is Go-only, and needs a module.** `Tab`, `gd` and `gr`
+  resolve Go references through `gopls`; everywhere else they match by
+  name and mark the row `(by name)`. A tree without a `go.mod`, a module
+  whose dependencies were never downloaded, or a repo too large to check
+  out falls back to the name index the same way. Rust stays displayed.
 - **Go and Rust only.** Other changed files are counted as skipped, not
   analyzed.
 - **Shallow clones** have no merge base to diff against. Fetch full

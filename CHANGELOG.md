@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The TUI navigates resolved edges. With `gopls` on the PATH, `Tab` and
+  `gd` follow a Go type reference to the definition the server names —
+  another package, or a file outside the reviewed tree (the standard
+  library, a dependency), which gets a `↗` row carrying its path and
+  line. `gr` inverts the resolved edges before the name index, so a type
+  whose name exists in three packages lists only the items that really
+  reference it. An edge the server did not resolve keeps the name
+  heuristic, and every such row says `(by name)`.
+- `gd` in the TUI unfolds the cursor row's type references and lands on
+  the first definition.
 - Go's reference graph resolves through your own `gopls`. With it on the
   PATH, `--json` asks the language server where each type reference in
   the review actually points, over a scratch checkout of both refs, and
