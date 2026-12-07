@@ -203,8 +203,18 @@ fn run(cli: &Cli) -> Result<()> {
             markdown::render_markdown(&mut out, &review)?;
         }
         OutputMode::Interactive => {
-            let index = build_type_index(&git, &mut registry, &range.head);
-            tui::run(&review, index, &RealEditor::from_env(repo_root))
+            // The review paints first; the index lands while it is open.
+            let (index_tx, index_rx) = std::sync::mpsc::channel();
+            let index_git = RealGit::new(repo_root.clone());
+            let head = range.head.clone();
+            std::thread::spawn(move || {
+                let index = Registry::with_defaults().map_or_else(
+                    |_| TypeIndex::default(),
+                    |mut registry| build_type_index(&index_git, &mut registry, &head),
+                );
+                let _ = index_tx.send(index);
+            });
+            tui::run(&review, index_rx, &RealEditor::from_env(repo_root))
                 .context("interactive view failed")?;
         }
     }
