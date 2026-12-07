@@ -174,4 +174,5 @@ Producers turn a ref into a `Surface`; the core diffs Surfaces into a
 `ChangeSet`; frontends (TUI, plain text, JSON, markdown) display it.
 Deeper reading: [`docs/DESIGN.md`](docs/DESIGN.md),
 [`docs/JSON.md`](docs/JSON.md), [`docs/CI.md`](docs/CI.md),
-[`docs/STYLE.md`](docs/STYLE.md), [`docs/AGENTS.md`](docs/AGENTS.md).
+[`docs/STYLE.md`](docs/STYLE.md), [`docs/AGENTS.md`](docs/AGENTS.md),
+[`docs/RELEASING.md`](docs/RELEASING.md).
