@@ -33,7 +33,7 @@ use crate::core::{
     Coverage, FileChange, FileChangeKind, ItemStatus, ItemView, Resolved, TypeIndex,
 };
 use crate::item::{ItemId, Line as SourceLine};
-use crate::render::{UNPARSEABLE_NOTE, summarize};
+use crate::render::{ReviewMeta, UNPARSEABLE_NOTE, summarize};
 
 /// The authority to open the user's editor at a location. The TUI can
 /// spawn a process no other way: only the composition root constructs
@@ -276,13 +276,21 @@ struct App {
     matches: Vec<usize>,
     /// The title-bar summary: file and change counts.
     summary: String,
+    /// What the review compared, already spelled for display — the
+    /// worktree case reads as `main...worktree`.
+    range: String,
     cursor: usize,
     scroll: u16,
     viewport_height: u16,
 }
 
 impl App {
-    fn new(review: &[FileChange], coverage: Coverage, index: TypeIndex) -> Self {
+    fn new(
+        review: &[FileChange],
+        coverage: Coverage,
+        range: impl Into<String>,
+        index: TypeIndex,
+    ) -> Self {
         let mut app = Self {
             review: review.to_vec(),
             coverage,
@@ -299,6 +307,7 @@ impl App {
             headers: Vec::new(),
             matches: Vec::new(),
             summary: summarize(review),
+            range: range.into(),
             cursor: 0,
             scroll: 0,
             viewport_height: 0,
@@ -493,6 +502,17 @@ impl App {
             self.scroll = line.saturating_sub(self.viewport_height).saturating_add(1);
         }
         self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    /// The title bar: the review's counts, then what they were counted
+    /// against. The range is dimmed — it frames the review rather than
+    /// telling the reviewer anything to act on.
+    fn title(&self) -> Line<'static> {
+        Line::from(vec![
+            Span::raw(format!(" absolem · {} · ", self.summary)),
+            Span::raw(self.range.clone()).dim(),
+            Span::raw(" "),
+        ])
     }
 
     /// The first and last stop indices currently visible in the viewport.
@@ -1073,11 +1093,16 @@ fn render_lines(review: &[FileChange], ctx: &RenderCtx) -> Rendered {
 /// pumps key events, and restores the terminal on the way out.
 pub(crate) fn run(
     review: &[FileChange],
-    coverage: Coverage,
+    meta: &ReviewMeta<'_>,
     index: Receiver<TypeIndex>,
     editor: &impl EditorLauncher,
 ) -> io::Result<()> {
-    let mut app = App::new(review, coverage, TypeIndex::default());
+    let mut app = App::new(
+        review,
+        meta.coverage,
+        meta.range.to_string(),
+        TypeIndex::default(),
+    );
     app.pending_index = Some(index);
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, editor);
@@ -1184,9 +1209,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App, footer: &str) {
     } else {
         format!(" {}/{} ", app.cursor + 1, app.stops.len())
     };
+    let title = app.title();
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(format!(" absolem · {} ", app.summary))
+        .title(title)
         .title_bottom(footer)
         .title_bottom(Line::from(position).right_aligned());
     // Record the inner height so scroll clamping matches what's on screen,
@@ -1269,9 +1295,12 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
+    /// The range the test reviews report: `absolem main`'s default.
+    const RANGE: &str = "main...HEAD";
+
     /// `App` with an empty type index — expansion is exercised separately.
     fn app(review: &[FileChange]) -> App {
-        App::new(review, ANALYZED, TypeIndex::default())
+        App::new(review, ANALYZED, RANGE, TypeIndex::default())
     }
 
     /// A review whose one changed file was analyzed.
@@ -1684,6 +1713,29 @@ mod tests {
     }
 
     #[test]
+    fn title_names_the_counts_and_what_they_were_counted_against() {
+        let app = app(&[changed("a.go", vec![added(item("A", "func A()"))])]);
+        assert_eq!(
+            text(&app.title()),
+            " absolem · 1 file · +1 ~0 -0 · main...HEAD "
+        );
+    }
+
+    #[test]
+    fn title_spells_out_a_working_tree_review() {
+        let app = App::new(
+            &[changed("a.go", vec![added(item("A", "func A()"))])],
+            ANALYZED,
+            "origin/main...worktree",
+            TypeIndex::default(),
+        );
+        assert_eq!(
+            text(&app.title()),
+            " absolem · 1 file · +1 ~0 -0 · origin/main...worktree "
+        );
+    }
+
+    #[test]
     fn input_decodes_enter_as_open() {
         let mut input = InputState::default();
         assert_eq!(input.feed(KeyCode::Enter, false), Some(Motion::Open));
@@ -1761,7 +1813,12 @@ mod tests {
 
         let mut connect = item("Connect", "func Connect() *Client");
         connect.refs = vec![crate::item::TypeRef("Client".into())];
-        App::new(&[changed("a.go", vec![added(connect)])], ANALYZED, index)
+        App::new(
+            &[changed("a.go", vec![added(connect)])],
+            ANALYZED,
+            RANGE,
+            index,
+        )
     }
 
     #[test]
@@ -1861,7 +1918,7 @@ mod tests {
 
         let mut f = item("Walk", "func Walk(n Node)");
         f.refs = vec![crate::item::TypeRef("Node".into())];
-        let mut app = App::new(&[changed("a.go", vec![added(f)])], ANALYZED, index);
+        let mut app = App::new(&[changed("a.go", vec![added(f)])], ANALYZED, RANGE, index);
         app.viewport_height = 30;
 
         // Expand the review row: Node's definition unfolds.
@@ -1923,6 +1980,7 @@ mod tests {
                 vec![modified(item("Client", "type Client struct"), client)],
             )],
             ANALYZED,
+            RANGE,
             index,
         );
         app.viewport_height = 20;
