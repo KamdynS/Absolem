@@ -10,7 +10,6 @@
 //! pre-filtered, so every `FileChange` handed in renders.
 
 use std::io::{self, Write};
-use std::path::Path;
 
 use crate::core::{ChangeSet, Coverage, FileChange, FileChangeKind, ItemStatus, ItemView};
 
@@ -29,8 +28,14 @@ pub(crate) fn render_review(
             writeln!(out)?;
         }
         match &file.kind {
-            FileChangeKind::Deleted => render_deleted(out, &file.path)?,
-            FileChangeKind::Changed(changeset) => render_changeset(out, &file.path, changeset)?,
+            FileChangeKind::Deleted(changeset) => {
+                writeln!(out, "DELETED {}", file.path.display())?;
+                render_blocks(out, changeset)?;
+            }
+            FileChangeKind::Changed(changeset) => {
+                writeln!(out, "{}", file.path.display())?;
+                render_blocks(out, changeset)?;
+            }
         }
     }
     Ok(())
@@ -55,12 +60,7 @@ pub(crate) fn empty_note(coverage: Coverage) -> String {
     }
 }
 
-fn render_deleted(out: &mut impl Write, path: &Path) -> io::Result<()> {
-    writeln!(out, "DELETED {}", path.display())
-}
-
-fn render_changeset(out: &mut impl Write, path: &Path, changeset: &ChangeSet) -> io::Result<()> {
-    writeln!(out, "{}", path.display())?;
+fn render_blocks(out: &mut impl Write, changeset: &ChangeSet) -> io::Result<()> {
     let mut prev_was_composite = false;
     for block in &changeset.blocks {
         let composite = !block.members.is_empty();
@@ -180,12 +180,14 @@ mod tests {
     }
 
     #[test]
-    fn deleted_prints_marker() {
+    fn deleted_prints_marker_over_removed_items() {
         let review = vec![FileChange {
             path: PathBuf::from("foo.go"),
-            kind: FileChangeKind::Deleted,
+            kind: FileChangeKind::Deleted(ChangeSet {
+                blocks: vec![leaf(ItemStatus::Removed, "F", Kind::Function, "func F()")],
+            }),
         }];
-        assert_eq!(render(&review), "DELETED foo.go\n");
+        assert_eq!(render(&review), "DELETED foo.go\n  - func F()\n");
     }
 
     #[test]
@@ -270,7 +272,7 @@ mod tests {
             changed("a.go", vec![added("A", "func A()")]),
             FileChange {
                 path: PathBuf::from("b.go"),
-                kind: FileChangeKind::Deleted,
+                kind: FileChangeKind::Deleted(ChangeSet::default()),
             },
         ];
         assert_eq!(render(&review), "a.go\n  + func A()\n\nDELETED b.go\n");

@@ -35,21 +35,16 @@ pub(crate) fn render_json(
 }
 
 fn file_json(file: &FileChange) -> Value {
-    match &file.kind {
-        FileChangeKind::Deleted => json!({
-            "path": file.path.display().to_string(),
-            "status": "deleted",
-            "items": [],
-        }),
-        FileChangeKind::Changed(changeset) => {
-            let items: Vec<Value> = changeset.blocks.iter().map(view_json).collect();
-            json!({
-                "path": file.path.display().to_string(),
-                "status": "changed",
-                "items": items,
-            })
-        }
-    }
+    let (status, changeset) = match &file.kind {
+        FileChangeKind::Deleted(changeset) => ("deleted", changeset),
+        FileChangeKind::Changed(changeset) => ("changed", changeset),
+    };
+    let items: Vec<Value> = changeset.blocks.iter().map(view_json).collect();
+    json!({
+        "path": file.path.display().to_string(),
+        "status": status,
+        "items": items,
+    })
 }
 
 /// The item's path is omitted: it always equals the enclosing file
@@ -207,17 +202,35 @@ mod tests {
     }
 
     #[test]
-    fn deleted_file_has_deleted_status_and_no_items() {
+    fn deleted_file_has_deleted_status_and_removed_items() {
         let review = vec![FileChange {
             path: PathBuf::from("gone.rs"),
-            kind: FileChangeKind::Deleted,
+            kind: FileChangeKind::Deleted(ChangeSet {
+                blocks: vec![ItemView {
+                    status: ItemStatus::Removed,
+                    item: item("f", Kind::Function, "pub fn f()", 3),
+                    members: Vec::new(),
+                }],
+            }),
         }];
         assert_eq!(
             render(&review),
             json!({
                 "version": 2,
                 "skipped": 0,
-                "files": [{ "path": "gone.rs", "status": "deleted", "items": [] }],
+                "files": [{
+                    "path": "gone.rs",
+                    "status": "deleted",
+                    "items": [{
+                        "status": "removed",
+                        "kind": "function",
+                        "name": "f",
+                        "signature": "pub fn f()",
+                        "line": 3,
+                        "refs": [],
+                        "members": [],
+                    }],
+                }],
             })
         );
     }

@@ -27,8 +27,12 @@ pub(crate) fn render_markdown(
     for file in review {
         writeln!(out)?;
         match &file.kind {
-            FileChangeKind::Deleted => {
+            FileChangeKind::Deleted(changeset) => {
                 writeln!(out, "**`{}`** — deleted", file.path.display())?;
+                if !changeset.is_empty() {
+                    writeln!(out)?;
+                    render_fence(out, changeset)?;
+                }
             }
             FileChangeKind::Changed(changeset) => {
                 writeln!(out, "**`{}`**", file.path.display())?;
@@ -210,12 +214,18 @@ mod tests {
     }
 
     #[test]
-    fn deleted_file_renders_without_a_fence() {
+    fn deleted_file_fences_its_removed_items() {
         let review = vec![
             changed("a.go", vec![leaf(ItemStatus::Added, "A", "func A()")]),
             FileChange {
                 path: PathBuf::from("gone.go"),
-                kind: FileChangeKind::Deleted,
+                kind: FileChangeKind::Deleted(ChangeSet {
+                    blocks: vec![leaf(ItemStatus::Removed, "G", "func G()")],
+                }),
+            },
+            FileChange {
+                path: PathBuf::from("empty.go"),
+                kind: FileChangeKind::Deleted(ChangeSet::default()),
             },
         ];
         assert_eq!(
@@ -230,6 +240,12 @@ mod tests {
                 "```\n",
                 "\n",
                 "**`gone.go`** — deleted\n",
+                "\n",
+                "```diff\n",
+                "- func G()\n",
+                "```\n",
+                "\n",
+                "**`empty.go`** — deleted\n",
             )
         );
     }
