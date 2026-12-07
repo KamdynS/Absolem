@@ -111,6 +111,21 @@ pub(crate) struct Coverage {
     pub(crate) skipped: usize,
 }
 
+/// A review's fidelity: how its Surfaces were produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tier {
+    /// Tree-sitter extraction; type references are displayed, not resolved.
+    Syntactic,
+}
+
+impl Tier {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Syntactic => "syntactic",
+        }
+    }
+}
+
 /// A resolved type reference: the definition chosen, and how contested
 /// its name is. `candidates` of one means the name is unambiguous;
 /// anything higher means resolution had to guess and frontends should

@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 
-use crate::core::{Coverage, FileChange, FileChangeKind, TypeIndex, diff};
+use crate::core::{Coverage, FileChange, FileChangeKind, Tier, TypeIndex, diff};
 use crate::git::{ChangeStatus, ChangedFile, DiffMode, GitError, GitRepo, RealGit, RefRange, Rev};
 use crate::item::Line;
 use crate::producer::{Producer, ProducerError, Registry};
@@ -192,7 +192,13 @@ fn run(cli: &Cli) -> Result<()> {
         OutputMode::Json => {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            json::render_json(&mut out, &review, coverage)?;
+            let meta = json::ReviewMeta {
+                absolem: env!("CARGO_PKG_VERSION"),
+                range: &range,
+                tier: Tier::Syntactic,
+                coverage,
+            };
+            json::render_json(&mut out, &review, &meta)?;
         }
         OutputMode::Markdown => {
             let stdout = std::io::stdout();

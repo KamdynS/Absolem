@@ -257,7 +257,7 @@ fn plain_is_the_default_when_stdout_is_piped() {
 }
 
 #[test]
-fn json_output_is_schema_v2_with_member_grouping() {
+fn json_output_is_schema_v3_with_review_metadata() {
     let repo = ScratchRepo::new();
     repo.write(
         "client.go",
@@ -272,7 +272,14 @@ fn json_output_is_schema_v2_with_member_grouping() {
     repo.commit("add a field");
     let out = repo.absolem(&["main", "--json"]);
     let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(doc["version"], 2);
+    assert_eq!(doc["version"], 3);
+    assert_eq!(doc["absolem"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doc["tier"], "syntactic");
+    assert_eq!(
+        doc["range"],
+        serde_json::json!({ "base": "main", "head": "HEAD", "mode": "..." })
+    );
+    assert_eq!((&doc["analyzed"], &doc["skipped"]), (&1.into(), &0.into()));
     let file = &doc["files"][0];
     assert_eq!(file["path"], "client.go");
     let block = &file["items"][0];
