@@ -1,0 +1,28 @@
+# The capability-injection backstop (docs/STYLE.md §3.4).
+#
+# Pure code takes capabilities; real effects are constructed at the edges and
+# nowhere else. Clippy reports these paths wherever they appear. The only
+# exemptions are the two effectful seams — `src/git.rs` (the `git` subprocess
+# and worktree reads) and the editor launcher in `src/main.rs` — each marked
+# with an `#[allow]` that explains itself, plus the end-to-end suite, which
+# exists to exercise the real capabilities.
+#
+# Adding a path here is a design event: it widens the surface pure code is
+# forbidden to reach for, so say why in the MR.
+
+disallowed-types = [
+  { path = "std::process::Command", reason = "inject a ProcessRunner" },
+  { path = "std::fs::File",         reason = "inject a FileSystem" },
+]
+
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "inject a Clock" },
+  { path = "std::time::Instant::now",    reason = "inject a Clock" },
+  { path = "std::fs::read",              reason = "inject a FileSystem" },
+  { path = "std::fs::read_to_string",    reason = "inject a FileSystem" },
+  { path = "std::fs::write",             reason = "inject a FileSystem" },
+  { path = "std::fs::read_dir",          reason = "inject a FileSystem" },
+  { path = "std::fs::create_dir_all",    reason = "inject a FileSystem" },
+  { path = "std::fs::remove_file",       reason = "inject a FileSystem" },
+  { path = "std::fs::remove_dir_all",    reason = "inject a FileSystem" },
+]

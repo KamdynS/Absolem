@@ -1,5 +1,13 @@
 //! The `GitRepo` capability and its real shell-out-to-`git` implementation.
 
+// The git edge: the only place that spawns `git` or reads the worktree. Every
+// other module takes the capability instead (docs/STYLE.md §3).
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "this module is the git capability's real implementation"
+)]
+
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

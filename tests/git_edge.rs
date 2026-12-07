@@ -5,7 +5,13 @@
 //! against actual git. Deliberately few: coverage here mirrors where
 //! boundary bugs have actually appeared.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_types,
+    clippy::disallowed_methods
+)]
 
 use std::path::PathBuf;
 use std::process::Command;

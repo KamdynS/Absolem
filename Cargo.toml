@@ -63,6 +63,11 @@ print_stdout       = "warn"
 print_stderr       = "warn"
 exit               = "warn"
 
+# --- Capability backstop: the disallowed lists live in clippy.toml ---
+# Enabling them here makes those lists load-bearing instead of inert.
+disallowed_types   = "warn"
+disallowed_methods = "warn"
+
 [lints.rust]
 unsafe_code        = "forbid"
 unreachable_pub    = "warn"
