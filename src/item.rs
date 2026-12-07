@@ -2,7 +2,9 @@
 //!
 //! `ItemId` is what makes the diff possible — it identifies "the same item"
 //! across two Surfaces so the core can tell *modified* (same id, different
-//! signature) from *added + removed* (different ids).
+//! shape) from *added + removed* (different ids). `signature` is the
+//! declaration as the source writes it, for display; `shape` is that
+//! declaration with any body stripped, for comparison.
 //!
 //! The disambiguator is currently just a string baked into `name`:
 //! plain functions, structs, interfaces, types, consts, vars use their
@@ -26,7 +28,7 @@ impl fmt::Display for Line {
     }
 }
 
-/// A reference from an item's signature to a type it uses, as written
+/// A reference from an item's declaration to a type it uses, as written
 /// in the source (pointer/reference sugar stripped). A display name,
 /// not a resolved identity: consumers resolve it by name lookup where
 /// Surfaces aggregate.
@@ -36,7 +38,16 @@ pub(crate) struct TypeRef(pub(crate) String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Item {
     pub(crate) id: ItemId,
+    /// The declaration as written at the ref: whole source lines with
+    /// the first line's indentation removed. Several lines when the
+    /// declaration itself is several lines. Nothing here is synthesized:
+    /// a frontend printing it shows the file's own text.
     pub(crate) signature: String,
+    /// The declaration's shape: the same text without any body or
+    /// initializer, whitespace collapsed. This, not `signature`, decides
+    /// whether an item is modified — a one-line body shares its line
+    /// with the declaration, and editing it is not a change in shape.
+    pub(crate) shape: String,
     /// Where the item's declaration starts at the ref it was extracted
     /// from.
     pub(crate) line: Line,
@@ -49,6 +60,41 @@ pub(crate) struct Item {
     pub(crate) parent: Option<String>,
     /// Types this item's signature references, in source order, deduped.
     pub(crate) refs: Vec<TypeRef>,
+    /// Where the source writes the declaration: top level, inside the
+    /// parent composite's own braces, or inside a block spelled out in
+    /// the source (an `impl`).
+    pub(crate) placement: Placement,
+    /// The line that closes the block this declaration opens, as
+    /// written, when the source writes its contents on later lines.
+    /// `None` when the declaration is complete as written — including a
+    /// one-line body, which is displayed rather than elided.
+    pub(crate) footer: Option<String>,
+}
+
+/// Where the source writes an item's declaration, relative to the
+/// composite a review groups it under. Rendering needs it because a
+/// member is only written inside its parent's braces when the source
+/// says so: a Go method hangs off its receiver type but sits at the
+/// file's top level, and a Rust method sits in its `impl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// At the file's top level. Also where a Go method sits, reviewed
+    /// beside the type its receiver names.
+    TopLevel,
+    /// Inside the braces of the composite the review groups this item
+    /// under: a struct field, an enum variant, a trait or interface
+    /// member.
+    Body,
+    /// Inside a block the source spells out — an `impl` block.
+    Block(Block),
+}
+
+/// A block of source text as written: the lines that open it and the
+/// line that closes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub(crate) header: String,
+    pub(crate) footer: String,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]

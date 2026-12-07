@@ -1,20 +1,24 @@
 //! Tree-sitter-based extraction of top-level Go items.
 //!
-//! Walks the root node's direct children. For each item:
-//! function/method bodies are stripped at the `body` field; struct and
-//! interface type bodies are stripped to `type <name> struct` /
-//! `type <name> interface`; aliases and `type Foo Bar` definitions are
-//! rendered as-is. `const` and `var` blocks are split per-spec so each
-//! identifier becomes its own `Item` with a stable id; this is what
-//! lets the diff distinguish "added a const" from "modified a const"
-//! when the file is reordered.
+//! Walks the root node's direct children. Each item's `signature` is the
+//! declaration as the file writes it: whole source lines, sliced by byte
+//! range, never regenerated. A body written on later lines is elided and
+//! the line that closes it carried in `footer`; one written on the
+//! declaration's own line is displayed with it. Struct and interface
+//! members are one `Item` each, placed inside their parent's braces.
+//! `const` and `var` declarations are split per-spec so each identifier
+//! becomes its own `Item` with a stable id; this is what lets the diff
+//! distinguish "added a const" from "modified a const" when the file is
+//! reordered.
 
 use std::path::Path;
 
 use tree_sitter::{Node, Parser};
 
-use crate::item::{Item, ItemId, Kind, Line, TypeRef};
-use crate::producer::{Producer, ProducerError, parse_clean};
+use crate::item::{Item, ItemId, Kind, Line, Placement, TypeRef};
+use crate::producer::{
+    Declaration, Producer, ProducerError, declaration, parse_clean, shape, spans_lines,
+};
 use crate::surface::Surface;
 
 /// Go's predeclared identifiers — never worth a `TypeRef`.
@@ -121,17 +125,16 @@ fn extract_into(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
     match node.kind() {
         "function_declaration" => {
             if let Some(name) = name_field(node, source) {
-                out.push(Item {
-                    id: ItemId {
-                        path: path.to_path_buf(),
-                        kind: Kind::Function,
-                        name: name.into(),
-                    },
-                    signature: signature_without_body(node, source),
-                    line: start_line(node),
-                    parent: None,
-                    refs: collect_refs(node, source, body_start(node), &[]),
-                });
+                push_item(
+                    node,
+                    source,
+                    path,
+                    Kind::Function,
+                    name.into(),
+                    None,
+                    &[],
+                    out,
+                );
             }
         }
         "method_declaration" => {
@@ -139,18 +142,17 @@ fn extract_into(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
                 .child_by_field_name("receiver")
                 .and_then(|r| receiver_type_name(r, source));
             if let (Some(method), Some(receiver)) = (name_field(node, source), receiver) {
-                out.push(Item {
-                    id: ItemId {
-                        path: path.to_path_buf(),
-                        kind: Kind::Method,
-                        name: format!("{receiver}.{method}"),
-                    },
-                    signature: signature_without_body(node, source),
-                    line: start_line(node),
-                    parent: Some(receiver.to_owned()),
-                    // The receiver type is the parent, not a reference.
-                    refs: collect_refs(node, source, body_start(node), &[receiver]),
-                });
+                // The receiver type is the parent, not a reference.
+                push_item(
+                    node,
+                    source,
+                    path,
+                    Kind::Method,
+                    format!("{receiver}.{method}"),
+                    Some(receiver),
+                    &[receiver],
+                    out,
+                );
             }
         }
         "type_declaration" => {
@@ -161,12 +163,57 @@ fn extract_into(node: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
                 }
             }
         }
-        "const_declaration" => emit_value_specs(node, source, path, Kind::Const, "const", out),
-        "var_declaration" => emit_value_specs(node, source, path, Kind::Var, "var", out),
+        "const_declaration" => emit_value_specs(node, source, path, Kind::Const, out),
+        "var_declaration" => emit_value_specs(node, source, path, Kind::Var, out),
         // Skipped: `package_clause`, `import_declaration`, `comment`,
         // and `ERROR` nodes. None contribute API shape.
         _ => {}
     }
+}
+
+/// Pushes one declaration written at the file's top level. A Go method
+/// lands here too: it hangs off its receiver type for review purposes,
+/// but the source writes it outside the type.
+#[allow(clippy::too_many_arguments)]
+fn push_item(
+    node: Node<'_>,
+    source: &str,
+    path: &Path,
+    kind: Kind,
+    name: String,
+    parent: Option<&str>,
+    exclude: &[&str],
+    out: &mut Surface,
+) {
+    let elided = node.child_by_field_name("body");
+    let declaration = declaration(source, node, elided);
+    let cut = cut(&declaration, elided);
+    out.push(Item {
+        id: ItemId {
+            path: path.to_path_buf(),
+            kind,
+            name,
+        },
+        signature: declaration.text,
+        shape: shape(source, node, elided.map(|body| body.start_byte())),
+        line: start_line(node),
+        parent: parent.map(str::to_owned),
+        refs: collect_refs(node, source, cut, exclude),
+        placement: Placement::TopLevel,
+        footer: declaration.footer,
+    });
+}
+
+/// The byte where a reference walk stops: a declaration's elided
+/// contents start there, so nothing inside them counts as a reference.
+/// A declaration displayed whole — including a one-line body — is walked
+/// to its end, since its types are on screen.
+fn cut(declaration: &Declaration, node: Option<Node<'_>>) -> Option<usize> {
+    declaration
+        .footer
+        .is_some()
+        .then(|| node.map(|node| node.start_byte()))
+        .flatten()
 }
 
 /// The 1-based line a node's declaration starts on.
@@ -177,12 +224,6 @@ fn start_line(node: Node<'_>) -> Line {
 fn name_field<'a>(node: Node<'a>, source: &'a str) -> Option<&'a str> {
     node.child_by_field_name("name")
         .map(|n| &source[n.byte_range()])
-}
-
-/// Where a declaration's body starts, if it has one — the cut point for
-/// signatures and reference collection.
-fn body_start(node: Node<'_>) -> Option<usize> {
-    node.child_by_field_name("body").map(|b| b.start_byte())
 }
 
 /// Method ids are `Receiver.Method`; the receiver is the type name with
@@ -210,14 +251,9 @@ fn unwrap_pointer<'a>(ty: Node<'a>, source: &'a str) -> &'a str {
     &source[ty.byte_range()]
 }
 
-fn signature_without_body(node: Node<'_>, source: &str) -> String {
-    let end = body_start(node).unwrap_or_else(|| node.end_byte());
-    source[node.start_byte()..end].trim().to_owned()
-}
-
-/// Emits the item for one `type_spec` / `type_alias`, then — for structs
-/// and interfaces — one item per member, so a member change diffs to
-/// exactly that member.
+/// Emits the item for one `type_spec` / `type_alias`, then — for a struct
+/// or interface written across lines — one item per member, so a member
+/// change diffs to exactly that member.
 fn emit_type_spec(spec: Node<'_>, source: &str, path: &Path, out: &mut Surface) {
     let Some(name_node) = spec.child_by_field_name("name") else {
         return;
@@ -227,44 +263,39 @@ fn emit_type_spec(spec: Node<'_>, source: &str, path: &Path, out: &mut Surface) 
         return;
     };
     let is_alias = spec.kind() == "type_alias";
-    let (kind, signature, refs) = match ty_node.kind() {
+    let (kind, refs) = match ty_node.kind() {
         // Headers of composites carry no refs; their members do.
-        "struct_type" => (Kind::Struct, format!("type {name} struct"), Vec::new()),
-        "interface_type" => (
-            Kind::Interface,
-            format!("type {name} interface"),
-            Vec::new(),
-        ),
+        "struct_type" => (Kind::Struct, Vec::new()),
+        "interface_type" => (Kind::Interface, Vec::new()),
         _ => {
-            let ty = &source[ty_node.byte_range()];
-            let signature = if is_alias {
-                format!("type {name} = {ty}")
-            } else {
-                format!("type {name} {ty}")
-            };
             let kind = if is_alias {
                 Kind::TypeAlias
             } else {
                 Kind::Type
             };
-            (
-                kind,
-                signature,
-                collect_refs(ty_node, source, None, &[name]),
-            )
+            (kind, collect_refs(ty_node, source, None, &[name]))
         }
     };
+    let elided = matches!(ty_node.kind(), "struct_type" | "interface_type").then_some(ty_node);
+    let declaration = declaration(source, spec, elided);
+    let shape = shape(source, spec, elided.map(|ty| ty.start_byte()));
     out.push(Item {
         id: ItemId {
             path: path.to_path_buf(),
             kind,
             name: name.into(),
         },
-        signature,
+        signature: declaration.text,
+        shape,
         line: start_line(spec),
         parent: None,
         refs,
+        placement: Placement::TopLevel,
+        footer: declaration.footer,
     });
+    if !spans_lines(ty_node) {
+        return;
+    }
     match ty_node.kind() {
         "struct_type" => emit_struct_fields(ty_node, source, path, name, out),
         "interface_type" => emit_interface_members(ty_node, source, path, name, out),
@@ -273,9 +304,9 @@ fn emit_type_spec(spec: Node<'_>, source: &str, path: &Path, out: &mut Surface) 
 }
 
 /// One `Item` per `field_declaration`, named `Struct.field`. Multi-name
-/// fields (`a, b int`) collapse to one item keyed by the first name,
-/// like multi-name const/var specs. Embedded fields are keyed by their
-/// type text (pointer stripped) and read `Struct embeds Type`.
+/// fields (`a, b int`) collapse to one item keyed by the first name, like
+/// multi-name const/var specs. Embedded fields are keyed by their type
+/// text (pointer stripped) and read as the line the source writes.
 fn emit_struct_fields(
     struct_ty: Node<'_>,
     source: &str,
@@ -293,37 +324,22 @@ fn emit_struct_fields(
         }
         let mut name_cursor = field.walk();
         let mut names = field.children_by_field_name("name", &mut name_cursor);
-        let (name, signature) = if let Some(first) = names.next() {
-            let field_text = normalize_whitespace(&source[field.byte_range()]);
-            (
-                source[first.byte_range()].to_owned(),
-                format!("{parent}.{field_text}"),
-            )
+        let name = if let Some(first) = names.next() {
+            source[first.byte_range()].to_owned()
         } else {
             // No name field: an embedded type.
             let Some(ty) = field.child_by_field_name("type") else {
                 continue;
             };
-            let ty_text = normalize_whitespace(unwrap_pointer(ty, source));
-            (ty_text.clone(), format!("{parent} embeds {ty_text}"))
+            unwrap_pointer(ty, source).to_owned()
         };
-        out.push(Item {
-            id: ItemId {
-                path: path.to_path_buf(),
-                kind: Kind::Field,
-                name: format!("{parent}.{name}"),
-            },
-            signature,
-            line: start_line(field),
-            parent: Some(parent.to_owned()),
-            refs: collect_refs(field, source, None, &[parent]),
-        });
+        push_member(field, source, path, parent, &name, Kind::Field, out);
     }
 }
 
-/// One `Item` per interface member: `method_elem`s become
-/// `Interface.Method(sig)`, embedded interfaces and type constraints
-/// (`type_elem`) read `Interface embeds T`.
+/// One `Item` per interface member: `method_elem`s keyed by method name,
+/// embedded interfaces and type constraints (`type_elem`) by their type
+/// text.
 fn emit_interface_members(
     iface_ty: Node<'_>,
     source: &str,
@@ -333,46 +349,69 @@ fn emit_interface_members(
 ) {
     let mut cursor = iface_ty.walk();
     for member in iface_ty.named_children(&mut cursor) {
-        let (name, signature) = match member.kind() {
+        let name = match member.kind() {
             "method_elem" => {
                 let Some(method) = name_field(member, source) else {
                     continue;
                 };
-                let text = normalize_whitespace(&source[member.byte_range()]);
-                (method.to_owned(), format!("{parent}.{text}"))
+                method.to_owned()
             }
             "type_elem" => {
-                let text = normalize_whitespace(&source[member.byte_range()]);
-                (text.clone(), format!("{parent} embeds {text}"))
+                let Some(ty) = member
+                    .child_by_field_name("type")
+                    .or_else(|| member.named_child(0))
+                else {
+                    continue;
+                };
+                unwrap_pointer(ty, source).to_owned()
             }
             _ => continue,
         };
-        out.push(Item {
-            id: ItemId {
-                path: path.to_path_buf(),
-                kind: Kind::InterfaceMethod,
-                name: format!("{parent}.{name}"),
-            },
-            signature,
-            line: start_line(member),
-            parent: Some(parent.to_owned()),
-            refs: collect_refs(member, source, None, &[parent]),
-        });
+        push_member(
+            member,
+            source,
+            path,
+            parent,
+            &name,
+            Kind::InterfaceMethod,
+            out,
+        );
     }
 }
 
-/// Splits `const (...)` / `var (...)` blocks into one `Item` per spec,
-/// each keyed by its first identifier. Multi-name specs like
-/// `const A, B = 1, 2` collapse to one item under `A` — splitting those
-/// further is a refinement we'll make if real diffs demand it.
-fn emit_value_specs(
+/// Pushes one member written inside its composite's braces, with the
+/// line the source writes as its declaration.
+fn push_member(
     node: Node<'_>,
     source: &str,
     path: &Path,
+    parent: &str,
+    name: &str,
     kind: Kind,
-    prefix: &str,
     out: &mut Surface,
 ) {
+    let declaration = declaration(source, node, None);
+    out.push(Item {
+        id: ItemId {
+            path: path.to_path_buf(),
+            kind,
+            name: format!("{parent}.{name}"),
+        },
+        signature: declaration.text,
+        shape: shape(source, node, None),
+        line: start_line(node),
+        parent: Some(parent.to_owned()),
+        refs: collect_refs(node, source, None, &[parent]),
+        placement: Placement::Body,
+        footer: declaration.footer,
+    });
+}
+
+/// Splits `const (...)` / `var (...)` into one `Item` per spec, each
+/// keyed by its first identifier. Multi-name specs like
+/// `const A, B = 1, 2` collapse to one item under `A` — splitting those
+/// further is a refinement we'll make if real diffs demand it.
+fn emit_value_specs(node: Node<'_>, source: &str, path: &Path, kind: Kind, out: &mut Surface) {
     let target_spec = match kind {
         Kind::Const => "const_spec",
         Kind::Var => "var_spec",
@@ -386,17 +425,20 @@ fn emit_value_specs(
         let Some(name) = first_spec_name(child, source) else {
             continue;
         };
-        let body = normalize_whitespace(&source[child.byte_range()]);
+        let declaration = declaration(source, child, child.child_by_field_name("value"));
         out.push(Item {
             id: ItemId {
                 path: path.to_path_buf(),
                 kind,
                 name: name.into(),
             },
-            signature: format!("{prefix} {body}"),
+            signature: declaration.text,
+            shape: shape(source, child, None),
             line: start_line(child),
             parent: None,
             refs: collect_refs(child, source, None, &[]),
+            placement: Placement::TopLevel,
+            footer: declaration.footer,
         });
     }
 }
@@ -409,10 +451,6 @@ fn first_spec_name<'a>(spec: Node<'_>, source: &'a str) -> Option<&'a str> {
         }
     }
     None
-}
-
-fn normalize_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -445,7 +483,9 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id.kind, Kind::Function);
         assert_eq!(items[0].id.name, "Connect");
-        assert_eq!(items[0].signature, "func Connect(addr string) Client");
+        assert_eq!(items[0].signature, "func Connect(addr string) Client {");
+        assert_eq!(items[0].footer.as_deref(), Some("}"));
+        assert_eq!(items[0].placement, Placement::TopLevel);
     }
 
     #[test]
@@ -455,7 +495,8 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id.kind, Kind::Method);
         assert_eq!(items[0].id.name, "Client.Close");
-        assert_eq!(items[0].signature, "func (c *Client) Close() error");
+        assert_eq!(items[0].signature, "func (c *Client) Close() error {");
+        assert_eq!(items[0].parent.as_deref(), Some("Client"));
     }
 
     #[test]
@@ -482,10 +523,12 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].id.kind, Kind::Struct);
         assert_eq!(items[0].id.name, "Client");
-        assert_eq!(items[0].signature, "type Client struct");
+        assert_eq!(items[0].signature, "type Client struct {");
+        assert_eq!(items[0].footer.as_deref(), Some("}"));
         assert_eq!(items[1].id.kind, Kind::Field);
         assert_eq!(items[1].id.name, "Client.timeout");
-        assert_eq!(items[1].signature, "Client.timeout int");
+        assert_eq!(items[1].signature, "timeout int");
+        assert_eq!(items[1].placement, Placement::Body);
         assert_eq!(items[2].id.name, "Client.retries");
         assert_eq!(items[2].line.0, 5);
     }
@@ -496,14 +539,14 @@ mod tests {
         let items = extract(src);
         assert_eq!(items.len(), 2);
         assert_eq!(items[1].id.name, "P.x");
-        assert_eq!(items[1].signature, "P.x, y float64");
+        assert_eq!(items[1].signature, "x, y float64");
     }
 
     #[test]
     fn field_tag_is_part_of_the_shape() {
         let src = "package foo\n\ntype U struct {\n    Name string `json:\"name\"`\n}\n";
         let items = extract(src);
-        assert_eq!(items[1].signature, "U.Name string `json:\"name\"`");
+        assert_eq!(items[1].signature, "Name string `json:\"name\"`");
     }
 
     #[test]
@@ -513,9 +556,9 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[1].id.kind, Kind::Field);
         assert_eq!(items[1].id.name, "Client.Base");
-        assert_eq!(items[1].signature, "Client embeds Base");
+        assert_eq!(items[1].signature, "*Base");
         assert_eq!(items[2].id.name, "Client.io.Reader");
-        assert_eq!(items[2].signature, "Client embeds io.Reader");
+        assert_eq!(items[2].signature, "io.Reader");
     }
 
     #[test]
@@ -524,12 +567,12 @@ mod tests {
         let items = extract(src);
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].id.kind, Kind::Interface);
-        assert_eq!(items[0].signature, "type Reader interface");
+        assert_eq!(items[0].signature, "type Reader interface {");
         assert_eq!(items[1].id.kind, Kind::InterfaceMethod);
         assert_eq!(items[1].id.name, "Reader.Read");
-        assert_eq!(items[1].signature, "Reader.Read(p []byte) (int, error)");
+        assert_eq!(items[1].signature, "Read(p []byte) (int, error)");
         assert_eq!(items[2].id.name, "Reader.Close");
-        assert_eq!(items[2].signature, "Reader.Close() error");
+        assert_eq!(items[2].signature, "Close() error");
     }
 
     #[test]
@@ -539,9 +582,9 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[1].id.kind, Kind::InterfaceMethod);
         assert_eq!(items[1].id.name, "ReadCloser.Reader");
-        assert_eq!(items[1].signature, "ReadCloser embeds Reader");
+        assert_eq!(items[1].signature, "Reader");
         assert_eq!(items[2].id.name, "ReadCloser.io.Closer");
-        assert_eq!(items[2].signature, "ReadCloser embeds io.Closer");
+        assert_eq!(items[2].signature, "io.Closer");
     }
 
     #[test]
@@ -587,7 +630,7 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id.kind, Kind::Const);
         assert_eq!(items[0].id.name, "A");
-        assert_eq!(items[0].signature, "const A = 1");
+        assert_eq!(items[0].signature, "A = 1");
         assert_eq!(items[1].id.name, "B");
     }
 

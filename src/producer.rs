@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use tree_sitter::{Parser, Tree};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::surface::Surface;
 
@@ -73,6 +73,120 @@ impl Registry {
 
 fn extension(path: &Path) -> Option<&str> {
     path.extension().and_then(|ext| ext.to_str())
+}
+
+/// A declaration sliced from the source, verbatim: the lines as written,
+/// and the line that closes the block the declaration opens when its
+/// contents are elided.
+pub(crate) struct Declaration {
+    pub(crate) text: String,
+    pub(crate) footer: Option<String>,
+}
+
+/// Slices the declaration `node` writes. `elidable` is the node whose
+/// contents a review elides — a body or an initializer. When that node
+/// starts and ends on the same line the whole declaration is `node`'s
+/// own lines: a one-line body is asked to fit, not elided. Otherwise the
+/// declaration runs through the line that opens the block and `footer`
+/// is the line that closes it, with the contents in between elided.
+///
+/// A body that spans lines but holds nothing meaningful (`{` and `}`
+/// alone) is not elided either: eliding it would claim content the
+/// source does not have.
+pub(crate) fn declaration(source: &str, node: Node<'_>, elidable: Option<Node<'_>>) -> Declaration {
+    let whole = Declaration {
+        text: dedent(
+            &source[line_start(source, node.start_byte())
+                ..line_end(source, node.end_byte().saturating_sub(1))],
+        ),
+        footer: None,
+    };
+    let Some(elidable) = elidable else {
+        return whole;
+    };
+    let open = line_end(source, elidable.start_byte());
+    let close = line_start(source, elidable.end_byte().saturating_sub(1));
+    if close <= open || source[open..close].trim().is_empty() {
+        return whole;
+    }
+    Declaration {
+        text: dedent(&source[line_start(source, node.start_byte())..open]),
+        footer: Some(closing_line(source, elidable)),
+    }
+}
+
+/// The byte where the line holding `byte` starts.
+fn line_start(source: &str, byte: usize) -> usize {
+    let byte = byte.min(source.len());
+    source[..byte].rfind('\n').map_or(0, |at| at + 1)
+}
+
+/// The byte where the line holding `byte` ends (exclusive, before the
+/// newline).
+fn line_end(source: &str, byte: usize) -> usize {
+    let byte = byte.min(source.len());
+    source[byte..]
+        .find('\n')
+        .map_or(source.len(), |at| byte + at)
+}
+
+/// `text` with the first line's indentation removed from every line, and
+/// trailing whitespace trimmed per line. Continuation lines keep what
+/// indentation they had beyond it, so a wrapped declaration still reads
+/// as wrapped.
+fn dedent(text: &str) -> String {
+    let mut lines = text.split('\n');
+    let first = lines.next().unwrap_or_default();
+    let indent = first.len() - first.trim_start_matches([' ', '\t']).len();
+    let prefix = &first[..indent];
+    let mut out: Vec<&str> = Vec::new();
+    for (i, line) in std::iter::once(first).chain(lines).enumerate() {
+        let body = if i == 0 {
+            line.trim_start()
+        } else {
+            line.strip_prefix(prefix)
+                .unwrap_or_else(|| line.trim_start())
+        };
+        out.push(body.trim_end());
+    }
+    while out.last().is_some_and(|line| line.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// The declaration's shape: its text up to `cut` (a body or
+/// initializer), whitespace collapsed, trailing delimiters trimmed. Two
+/// items are the same shape when these match, so a body edit never reads
+/// as a structural change — even when the body shares a line with the
+/// declaration and therefore appears in `signature`.
+pub(crate) fn shape(source: &str, node: Node<'_>, cut: Option<usize>) -> String {
+    let end = cut
+        .unwrap_or_else(|| node.end_byte())
+        .max(node.start_byte());
+    let collapsed = source[node.start_byte()..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .trim_end_matches(|c: char| matches!(c, ';' | ',' | '=' | '{') || c.is_whitespace())
+        .to_owned()
+}
+
+/// Whether a node's contents are written across more than one line —
+/// the producers' test for "there are members on their own lines to
+/// extract" and "a body can be elided".
+pub(crate) fn spans_lines(node: Node<'_>) -> bool {
+    node.start_position().row != node.end_position().row
+}
+
+/// The line a node ends on, as written, trimmed. Used for the line that
+/// closes a block.
+pub(crate) fn closing_line(source: &str, node: Node<'_>) -> String {
+    let last = node.end_byte().saturating_sub(1);
+    source[line_start(source, last)..line_end(source, last)]
+        .trim()
+        .to_owned()
 }
 
 #[cfg(test)]
