@@ -90,6 +90,11 @@ pub(crate) trait GitRepo {
     /// other git call sees it.
     fn ref_exists(&self, ref_name: &str) -> Result<bool, GitError>;
 
+    /// The branch `origin/HEAD` points at, e.g. `origin/develop` —
+    /// origin's default branch as of the clone or the last
+    /// `git remote set-head`. `None` when origin/HEAD is not set.
+    fn origin_head(&self) -> Result<Option<String>, GitError>;
+
     /// Files changed across `range`, honoring its two-dot/three-dot
     /// semantics.
     fn changed_files(&self, range: &RefRange) -> Result<Vec<ChangedFile>, GitError>;
@@ -177,6 +182,24 @@ impl GitRepo for RealGit {
             ])?
             .status
             .success())
+    }
+
+    fn origin_head(&self) -> Result<Option<String>, GitError> {
+        let output = self.run(&[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ])?;
+        // `--quiet` makes "not set" exit 1 silently; anything else is a
+        // real failure.
+        match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )),
+            Some(1) => Ok(None),
+            _ => Err(failure(&output)),
+        }
     }
 
     fn changed_files(&self, range: &RefRange) -> Result<Vec<ChangedFile>, GitError> {

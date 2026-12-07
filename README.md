@@ -14,12 +14,13 @@ are. The name nods to Alice's caterpillar.
 ## Usage
 
 ```sh
-absolem                    # review origin/main...HEAD in the TUI
+absolem                    # review origin/HEAD's branch...HEAD in the TUI
 absolem main..v2.0         # any range; .. and ... keep git semantics
 absolem release            # bare base, head defaults to HEAD
 absolem --worktree         # your uncommitted work, untracked files included
 absolem HEAD.. -w          # just the uncommitted delta
 absolem --pr 42            # fetch and review a PR/MR from origin by number
+absolem --pr 42 release/x  # ...against an explicit base
 absolem --plain            # plain text (also the default when piped)
 absolem --json             # schema-versioned JSON for machine consumers
 absolem --markdown         # forge-flavored markdown for a CI comment
